@@ -444,6 +444,7 @@ export function buildHubServer(supervisor: Supervisor, secret: string, era: Era,
         }
       }
       if (managed.state !== 'up' || !managed.client) return toolError(`Server "${server}" is ${managed.state}, try again later.`);
+      gate?.touch(managed.name, callerOf(ctx));
       try {
         // Same forwarding rules as the per-server path, from the same code: a
         // child that asks something reaches the person through this door too.
@@ -488,6 +489,7 @@ export function buildHubServer(supervisor: Supervisor, secret: string, era: Era,
         return toolError(`Server "${server}" failed to start: ${reason(error)}`);
       }
       managed.markUsed();
+      gate?.touch(managed.name, callerOf(ctx));
       return structured({ name: managed.name, status: managed.state, toolCount: managed.tools.length });
     }
   );

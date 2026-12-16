@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { ToolFilterConfig } from './tool-filter.js';
 import type { PassthroughConfig } from './elicitation.js';
 import type { SubscriptionsConfig } from './subscriptions.js';
-import { UNLOCK_MAX_MINUTES } from './unlock/policy.js';
+import { UNLOCK_DEFAULT_MAX_MINUTES, UNLOCK_MAX_MINUTES } from './unlock/policy.js';
 import type { UnlockConfig } from './unlock/policy.js';
 import { CONFIG_POLL_INTERVAL_MS } from './timings.js';
 
@@ -467,24 +467,27 @@ function parseSubscriptions(name: string, entry: Record<string, unknown>): Subsc
 function parseUnlock(name: string, entry: Record<string, unknown>): UnlockConfig {
   const value = entry.unlock;
   if (value === undefined || value === false) return {};
-  if (value === true) return { unlock: { tools: ['*'], maxMinutes: UNLOCK_MAX_MINUTES } };
+  if (value === true) return { unlock: { tools: ['*'], maxMinutes: UNLOCK_DEFAULT_MAX_MINUTES } };
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new ConfigError(`Server "${name}": "unlock" must be true, false or an object with "tools" and "maxMinutes"`);
+    throw new ConfigError(`Server "${name}": "unlock" must be true, false or an object with "tools", "maxMinutes" and "rolling"`);
   }
   const fields = value as Record<string, unknown>;
-  const unknown = Object.keys(fields).filter(key => key !== 'tools' && key !== 'maxMinutes');
+  const unknown = Object.keys(fields).filter(key => key !== 'tools' && key !== 'maxMinutes' && key !== 'rolling');
   if (unknown.length > 0) {
-    throw new ConfigError(`Server "${name}": unknown "unlock" field(s) ${unknown.map(key => JSON.stringify(key)).join(', ')} (supported: tools, maxMinutes)`);
+    throw new ConfigError(`Server "${name}": unknown "unlock" field(s) ${unknown.map(key => JSON.stringify(key)).join(', ')} (supported: tools, maxMinutes, rolling)`);
   }
   const tools = fields.tools === undefined ? ['*'] : validatePatterns(name, 'unlock.tools', requireStringArray(name, 'unlock.tools', fields.tools));
   if (tools.length === 0) {
     throw new ConfigError(`Server "${name}": "unlock.tools" must name at least one tool, or "*" for all of them`);
   }
-  const maxMinutes = fields.maxMinutes ?? UNLOCK_MAX_MINUTES;
+  const maxMinutes = fields.maxMinutes ?? UNLOCK_DEFAULT_MAX_MINUTES;
   if (!Number.isSafeInteger(maxMinutes) || (maxMinutes as number) < 0 || (maxMinutes as number) > UNLOCK_MAX_MINUTES) {
     throw new ConfigError(`Server "${name}": "unlock.maxMinutes" must be a whole number from 0 (only single calls) to ${UNLOCK_MAX_MINUTES}`);
   }
-  return { unlock: { tools, maxMinutes: maxMinutes as number } };
+  if (fields.rolling !== undefined && typeof fields.rolling !== 'boolean') {
+    throw new ConfigError(`Server "${name}": "unlock.rolling" must be a boolean`);
+  }
+  return { unlock: { tools, maxMinutes: maxMinutes as number, ...(fields.rolling === true ? { rolling: true } : {}) } };
 }
 
 function rejectLifecycle(name: string, entry: Record<string, unknown>, kind: string): void {

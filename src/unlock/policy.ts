@@ -1,17 +1,20 @@
 import { matches } from '../tool-filter.js';
 
-/** `unlock` in mcp.json: the locked tools and the longest unlock. */
+/** `unlock` in mcp.json: the locked tools, the longest unlock, and optional rolling expiration. */
 export interface UnlockPolicy {
   tools: string[];
   maxMinutes: number;
+  /** When true, window grants reset their expiry to `now + ttlMs` on each server interaction. */
+  rolling?: boolean;
 }
 
 export interface UnlockConfig {
   unlock?: UnlockPolicy;
 }
 
-export const UNLOCK_MAX_MINUTES = 240;
-export const UNLOCK_PRESETS: readonly number[] = [15, 30, 60, 120, 240];
+export const UNLOCK_DEFAULT_MAX_MINUTES = 240;
+export const UNLOCK_MAX_MINUTES = 43_200; // 30 days
+export const UNLOCK_PRESETS: readonly number[] = [15, 30, 60, 120, 240, 1440, 10_080, 43_200];
 export const UNLOCK_DEFAULT_MINUTES = 30;
 
 export type UnlockDuration = 'once' | number;

@@ -23,10 +23,12 @@ describe('unlock in mcp.json', () => {
     expect(parse(true).unlock).toEqual({ tools: ['*'], maxMinutes: 240 });
   });
 
-  it('an object names the tools and the cap', () => {
+  it('an object names the tools, cap, and optional rolling mode', () => {
     expect(parse({ tools: ['send_mail', 'reply_*'], maxMinutes: 60 }).unlock).toEqual({ tools: ['send_mail', 'reply_*'], maxMinutes: 60 });
     expect(parse({}).unlock).toEqual({ tools: ['*'], maxMinutes: 240 });
     expect(parse({ maxMinutes: 0 }).unlock).toEqual({ tools: ['*'], maxMinutes: 0 });
+    expect(parse({ maxMinutes: 43_200, rolling: true }).unlock).toEqual({ tools: ['*'], maxMinutes: 43_200, rolling: true });
+    expect(parse({ maxMinutes: 1440, rolling: false }).unlock).toEqual({ tools: ['*'], maxMinutes: 1440 });
   });
 
   it.each([
@@ -34,15 +36,16 @@ describe('unlock in mcp.json', () => {
     ['yes', '"unlock" must be true, false or an object'],
     [[], '"unlock" must be true, false or an object'],
     [1, '"unlock" must be true, false or an object'],
-    [{ tool: ['x'] }, 'unknown "unlock" field(s) "tool" (supported: tools, maxMinutes)'],
+    [{ tool: ['x'] }, 'unknown "unlock" field(s) "tool" (supported: tools, maxMinutes, rolling)'],
     [{ tools: [] }, '"unlock.tools" must name at least one tool'],
     [{ tools: 'x' }, '"unlock.tools" must be an array of strings'],
     [{ tools: [''] }, '"unlock.tools" must not contain an empty string'],
     [{ tools: ['a*b'] }, 'only a trailing "*" is supported'],
     [{ maxMinutes: -1 }, '"unlock.maxMinutes" must be a whole number from 0'],
-    [{ maxMinutes: 241 }, '"unlock.maxMinutes" must be a whole number from 0'],
+    [{ maxMinutes: 43_201 }, '"unlock.maxMinutes" must be a whole number from 0'],
     [{ maxMinutes: 1.5 }, '"unlock.maxMinutes" must be a whole number from 0'],
-    [{ maxMinutes: '60' }, '"unlock.maxMinutes" must be a whole number from 0']
+    [{ maxMinutes: '60' }, '"unlock.maxMinutes" must be a whole number from 0'],
+    [{ rolling: 'yes' }, '"unlock.rolling" must be a boolean']
   ])('refuses %j', (unlock, message) => {
     expect(() => parse(unlock)).toThrowError(message);
   });

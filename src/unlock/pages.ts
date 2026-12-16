@@ -21,6 +21,10 @@ export const PAGE_STYLE = `<style>
 export function durationLabel(duration: UnlockDuration): string {
   if (duration === 'once') return 'Only this call';
   if (duration < 60) return `${duration} minutes`;
+  if (duration >= 1440 && duration % 1440 === 0) {
+    const days = duration / 1440;
+    return days === 1 ? '1 day' : `${days} days`;
+  }
   return duration === 60 ? '1 hour' : `${duration / 60} hours`;
 }
 
@@ -107,7 +111,12 @@ export function renderGrantList(grants: readonly (UnlockGrant & { id: string })[
     .map(grant => {
       const who = names(grant.clientId) ?? grant.clientId;
       const scope = grant.grantId === undefined ? 'every authorization' : 'one authorization';
-      const what = grant.kind === 'once' ? `one call of ${grant.tool ?? '?'}` : `until ${untilLabel(grant.expiresAt)}`;
+      const what =
+        grant.kind === 'once'
+          ? `one call of ${grant.tool ?? '?'}`
+          : grant.ttlMs
+            ? `until ${untilLabel(grant.expiresAt)} (rolling ${durationLabel(Math.round(grant.ttlMs / 60_000))})`
+            : `until ${untilLabel(grant.expiresAt)}`;
       return `  <div class="row"><span>${esc(grant.server)} · ${esc(who)} (${scope}) · ${esc(what)}</span>
   <form method="post" action="/unlock/lock"><input type="hidden" name="ticket" value="${esc(ticket)}"><input type="hidden" name="grant" value="${esc(grant.id)}"><button type="submit">Lock now</button></form></div>`;
     })

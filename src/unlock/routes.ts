@@ -39,12 +39,16 @@ const choicesFor = (request: UnlockRequest, policy: UnlockPolicy) => {
 };
 
 const parseDuration = (raw: unknown, choices: readonly UnlockDuration[]): UnlockDuration | undefined => {
-  const value: UnlockDuration | undefined = raw === 'once' ? 'once' : typeof raw === 'string' && /^\d{1,4}$/.test(raw) ? Number(raw) : undefined;
+  const value: UnlockDuration | undefined = raw === 'once' ? 'once' : typeof raw === 'string' && /^\d{1,5}$/.test(raw) ? Number(raw) : undefined;
   return value !== undefined && choices.includes(value) ? value : undefined;
 };
 
-const describeGrant = (duration: UnlockDuration, now: number) =>
-  duration === 'once' ? 'for this one call' : `for ${durationLabel(duration)}, until ${untilLabel(now + duration * 60_000)}`;
+const describeGrant = (duration: UnlockDuration, now: number, rolling = false) =>
+  duration === 'once'
+    ? 'for this one call'
+    : rolling
+      ? `for ${durationLabel(duration)} of inactivity (rolling), until ${untilLabel(now + duration * 60_000)}`
+      : `for ${durationLabel(duration)}, until ${untilLabel(now + duration * 60_000)}`;
 
 const notFound = (res: Response) =>
   res.status(404).type('html').send(renderOutcome('Link expired', 'This unlock link has expired or does not exist. Ask the model to call the tool again for a new one.'));
@@ -63,11 +67,13 @@ export function createUnlockRoutes(options: UnlockRoutesOptions): Router {
 
 
 
-  const grantFor = (request: UnlockRequest, duration: UnlockDuration, now: number): string => {
+  const grantFor = (request: UnlockRequest, duration: UnlockDuration, policy: UnlockPolicy, now: number): string => {
     const base = { server: request.server, clientId: request.clientId, grantedAt: now, by: 'page' as const, ...(request.grantId !== undefined ? { grantId: request.grantId } : {}) };
-    return duration === 'once'
-      ? store.addUnlockGrant({ ...base, kind: 'once', tool: request.tool, argsHash: request.argsHash, expiresAt: now + REQUEST_TTL_MS })
-      : store.addUnlockGrant({ ...base, kind: 'window', expiresAt: now + duration * 60_000 });
+    if (duration === 'once') {
+      return store.addUnlockGrant({ ...base, kind: 'once', tool: request.tool, argsHash: request.argsHash, expiresAt: now + REQUEST_TTL_MS });
+    }
+    const ttlMs = duration * 60_000;
+    return store.addUnlockGrant({ ...base, kind: 'window', expiresAt: now + ttlMs, ...(policy.rolling ? { ttlMs } : {}) });
   };
 
 
@@ -144,16 +150,16 @@ export function createUnlockRoutes(options: UnlockRoutesOptions): Router {
       if (refused(res, verdict, page)) return;
       if (!runtime.decide(id, 'approved')) return void res.type('html').send(renderOutcome('Already decided', 'This request was decided meanwhile.'));
       const now = Date.now();
-      grantFor(request, duration, now);
+      grantFor(request, duration, policy, now);
       options.poke?.();
-      console.log(`mcp-hub: [${request.server}] unlocked ${duration === 'once' ? 'for one call' : `for ${duration} minutes`}, code ${request.code}`);
+      console.log(`mcp-hub: [${request.server}] unlocked ${duration === 'once' ? 'for one call' : `for ${duration} minutes${policy.rolling ? ' (rolling)' : ''}`}, code ${request.code}`);
       const ticket = runtime.issueTicket();
       res
         .type('html')
         .send(
           renderOutcome(
             'Unlocked',
-            `"${request.server}" is unlocked ${describeGrant(duration, now)}. Go back to your chat and ask the model to try again.`,
+            `"${request.server}" is unlocked ${describeGrant(duration, now, policy.rolling)}. Go back to your chat and ask the model to try again.`,
             renderGrantList(store.unlockGrants(), ticket, names)
           )
         );
@@ -216,10 +222,10 @@ export function createUnlockRoutes(options: UnlockRoutesOptions): Router {
       const duration = parseDuration(body.duration, choicesFor(request, policy).choices);
       if (duration === undefined || !runtime.decide(request.id, 'approved')) return dashboard(res, ticket, 'Choose how long to unlock for.');
       const now = Date.now();
-      grantFor(request, duration, now);
+      grantFor(request, duration, policy, now);
       options.poke?.();
-      console.log(`mcp-hub: [${request.server}] unlocked ${duration === 'once' ? 'for one call' : `for ${duration} minutes`}, code ${request.code}`);
-      dashboard(res, ticket, `"${request.server}" is unlocked ${describeGrant(duration, now)}.`);
+      console.log(`mcp-hub: [${request.server}] unlocked ${duration === 'once' ? 'for one call' : `for ${duration} minutes${policy.rolling ? ' (rolling)' : ''}`}, code ${request.code}`);
+      dashboard(res, ticket, `"${request.server}" is unlocked ${describeGrant(duration, now, policy.rolling)}.`);
     })
   );
 
@@ -235,10 +241,11 @@ export function createUnlockRoutes(options: UnlockRoutesOptions): Router {
       const duration = parseDuration(body.duration, durationChoices(policy, false));
       if (duration === undefined || duration === 'once') return dashboard(res, ticket, `Choose a duration ${server} allows.`);
       const now = Date.now();
-      store.addUnlockGrant({ server, clientId, kind: 'window', grantedAt: now, expiresAt: now + duration * 60_000, by: 'page' });
+      const ttlMs = duration * 60_000;
+      store.addUnlockGrant({ server, clientId, kind: 'window', grantedAt: now, expiresAt: now + ttlMs, ...(policy.rolling ? { ttlMs } : {}), by: 'page' });
       options.poke?.();
-      console.log(`mcp-hub: [${server}] unlocked ahead of a call for ${duration} minutes, for client ${logSafe(JSON.stringify(clientId))} and all its authorizations`);
-      dashboard(res, ticket, `"${server}" is unlocked for every authorization of that client ${describeGrant(duration, now)}.`);
+      console.log(`mcp-hub: [${server}] unlocked ahead of a call for ${duration} minutes${policy.rolling ? ' (rolling)' : ''}, for client ${logSafe(JSON.stringify(clientId))} and all its authorizations`);
+      dashboard(res, ticket, `"${server}" is unlocked for every authorization of that client ${describeGrant(duration, now, policy.rolling)}.`);
     })
   );
 

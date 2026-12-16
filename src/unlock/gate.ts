@@ -94,6 +94,12 @@ export class UnlockGate {
     );
   }
 
+  /** Slides matching rolling window grants forward on real server activity. */
+  touch(server: string, caller: Caller, now = Date.now()): boolean {
+    if (!caller.clientId) return false;
+    return this.options.store.touchUnlockGrants({ server, ...caller }, now);
+  }
+
   /** Ends the caller's own unlocks of a server. */
   endUnlocks(server: string, caller: Caller): number {
     const ended = this.options.store.revokeUnlockGrants({ server, clientId: caller.clientId, ...(caller.grantId !== undefined ? { grantId: caller.grantId } : {}) });

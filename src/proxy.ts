@@ -135,6 +135,7 @@ function buildProxyServer(managed: ManagedServer, secret: string, era: Era, gate
       if (gate) gate.assertOpen(managed, ctx);
       throw new ProtocolError(ProtocolErrorCode.InvalidRequest, `Server "${managed.name}" is locked`);
     }
+    gate?.touch(managed.name, callerOf(ctx));
     return use(request, ctx, resultSchema);
   };
   const caps = managed.capabilities ?? {};
@@ -173,6 +174,7 @@ function buildProxyServer(managed: ManagedServer, secret: string, era: Era, gate
       }
       // The caller's params go on unchanged: a gateway that rewrote them would
       // be inventing a contract the child never agreed to.
+      gate?.touch(managed.name, callerOf(ctx));
       const result = await forwardToolCall({ managed, tool: req.params.name, params: req.params, ctx, secret, via: 'server', admitted });
       // A question for the person is not a tool result and has no schema to be
       // projected against.

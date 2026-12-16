@@ -193,8 +193,13 @@ export interface UnlockGrant {
   argsHash?: string;
   grantedAt: number;
   expiresAt: number;
+  /** When set on a window grant, activity extends expiresAt to `now + ttlMs` (rolling window). */
+  ttlMs?: number;
   by: 'page' | 'cli';
 }
+
+/** Minimum extension before persisting a rolling unlock touch to state.json. */
+export const UNLOCK_TOUCH_THROTTLE_MS = 60_000;
 
 export interface UnlockGrantMatch {
   server: string;
@@ -691,6 +696,33 @@ export class AuthStore {
       this.state.unlockGrants[id] = { ...grant };
     });
     return id;
+  }
+
+  /**
+   * Slides `expiresAt` forward to `now + ttlMs` for matching live rolling window grants.
+   * Skips acquiring the write lock when no grant would advance by at least `minExtendMs`.
+   */
+  touchUnlockGrants(match: UnlockGrantMatch, now = Date.now(), minExtendMs = UNLOCK_TOUCH_THROTTLE_MS): boolean {
+    if (!match.clientId) return false;
+    this.reloadIfChanged();
+    const needsTouch = (grant: UnlockGrant): boolean =>
+      grant.kind === 'window' &&
+      typeof grant.ttlMs === 'number' &&
+      grant.ttlMs > 0 &&
+      grant.expiresAt > now &&
+      !this.revokedSince(grant) &&
+      AuthStore.grantMatches(grant, match) &&
+      now + grant.ttlMs - grant.expiresAt >= minExtendMs;
+    if (!Object.values(this.state.unlockGrants).some(needsTouch)) return false;
+    return this.mutate(() => {
+      let touched = false;
+      for (const grant of Object.values(this.state.unlockGrants)) {
+        if (!needsTouch(grant)) continue;
+        grant.expiresAt = now + grant.ttlMs!;
+        touched = true;
+      }
+      return touched;
+    });
   }
 
   /** Spends a matching once-grant, exactly once across concurrent calls. */
