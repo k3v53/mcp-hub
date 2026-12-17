@@ -25,6 +25,8 @@ import { UpstreamAuth, UpstreamLoginRequiredError } from './upstream/auth.js';
 import { boundedRedirectFetch } from './upstream/redirects.js';
 import { attachMcpParamHeaders, withMcpParamHeaders } from './upstream/param-headers.js';
 import { ToolCache } from './tool-cache.js';
+import { InClusterKubeApi, KubernetesScaler } from './lifecycle/kubernetes.js';
+import type { KubeApi } from './lifecycle/kubernetes.js';
 import type { ToolCacheEntry } from './tool-cache.js';
 import { filterTools, hasToolFilter, unmatchedPatterns } from './tool-filter.js';
 import { unmatchedUnlockPatterns } from './unlock/policy.js';
@@ -135,8 +137,26 @@ export function setDockerClient(client: DockerClient | undefined): void {
 }
 
 
+/**
+ * The workload behind a remote server, for a server the hub does not spawn but
+ * may still put to sleep.
+ *
+ * `up()` resolves once the upstream can be connected to; `down()` releases it.
+ * Both are idempotent and may be called in any order.
+ */
+export interface UpstreamLifecycle {
+  up(): Promise<void>;
+  down(): Promise<void>;
+}
+
 /** How an on-demand server behaves; an empty object means "always running" (today's behaviour). */
 export interface ManagedServerOptions {
+  /**
+   * Brought up before every connection attempt and released when the server
+   * sleeps — scale-to-zero for an upstream the hub did not start. Without
+   * `onDemand` it is only ever brought up.
+   */
+  lifecycle?: UpstreamLifecycle;
   /** Sleep when idle, wake on use, give up restarting a crashed server nobody asks for. */
   onDemand?: boolean;
   /** Idle window after which an on-demand server is put to sleep. */
@@ -447,6 +467,17 @@ export class ManagedServer {
     this.stopping = false;
     this.state = 'starting';
     const generation = ++this.generation;
+    if (this.options.lifecycle) {
+      // Before anything that talks to the upstream, including its login: with
+      // no replica running there is nobody to answer.
+      try {
+        await this.options.lifecycle.up();
+      } catch (error) {
+        if (generation !== this.generation) return;
+        this.onExit(`failed to start: ${(error as Error).message}`, generation);
+        return;
+      }
+    }
     if (this.options.auth) {
       // Getting a token is the one part of connecting that a restart cannot
       // fix, so it happens first and its failure is classified separately.
@@ -819,6 +850,7 @@ export class ManagedServer {
       // forever. Give up until the next wake, which starts fresh.
       console.error(`[${this.name}] down (${logSafe(reason, 500)}), giving up until next use after ${this.restartsSinceUse - 1} failed restarts`);
       this.state = 'sleeping';
+      void this.releaseWorkload();
       // lastGiveUpRetryAt stays as it is: zero after a first give-up, so the
       // next request retries at once; the time of that retry when the retry
       // is what failed, so the one after it waits for the backoff.
@@ -924,9 +956,9 @@ export class ManagedServer {
     });
   }
 
-  /** Sleeps an on-demand child, restarts an always-on one, leaves remote ones; `pending` while a start has yet to settle. */
+  /** Sleeps an on-demand child, restarts an always-on one, leaves remote ones that the hub cannot put to sleep; `pending` while a start has yet to settle. */
   async recycle(): Promise<'slept' | 'restarted' | 'kept' | 'pending'> {
-    if (this.config.kind === 'remote' || this.config.kind === 'socket') return 'kept';
+    if ((this.config.kind === 'remote' && !this.onDemand) || this.config.kind === 'socket') return 'kept';
     if (this.state === 'starting' || this.state === 'down') return 'pending';
     if (this.state !== 'up') return 'kept';
     if (this.onDemand) {
@@ -944,6 +976,20 @@ export class ManagedServer {
     await this.shutdown();
     this.state = 'sleeping';
     this.stopping = false;
+    await this.releaseWorkload();
+  }
+
+  /**
+   * Scales the upstream's workload down, for a server that has one. Never
+   * throws: a failed release leaves a workload running, which is a cost and
+   * not a reason to fail the sleep that asked for it.
+   */
+  async releaseWorkload(): Promise<void> {
+    try {
+      await this.options.lifecycle?.down();
+    } catch (error) {
+      console.error(`[${this.name}] could not release the workload: ${logSafe((error as Error).message, 500)}`);
+    }
   }
 }
 
@@ -958,6 +1004,8 @@ export interface SupervisorOptions {
    */
   idleTimeoutMs?: number;
   cache?: ToolCache;
+  /** The Kubernetes API for servers with a "kubernetes" block. Defaults to the cluster the hub runs in. */
+  kubeApi?: KubeApi;
   sweepIntervalMs?: number;
   wakeTimeoutMs?: number;
   /** Backs outbound OAuth for remote servers. Absent in stdio mode without a
@@ -1062,9 +1110,31 @@ export class Supervisor {
     return this.hubSubscriptions?.demand().toolsListChanged === true;
   }
 
+  private kube?: KubeApi;
+
+  private kubeApi(): KubeApi {
+    return this.options.kubeApi ?? (this.kube ??= new InClusterKubeApi());
+  }
+
   private buildManaged(name: string, cfg: ServerConfig): ManagedServer {
     const onUpstreamEvent = (event: ServerEvent) => this.onChildEvent(cfg, event);
     const aggregateWantsTools = () => this.aggregateWantsTools(cfg);
+    if (cfg.kind === 'remote' && cfg.kubernetes) {
+      const lifecycle = new KubernetesScaler(name, cfg.kubernetes, this.kubeApi());
+      const auth = this.options.upstreamAuth?.for(name, cfg);
+      const common = { onUpstreamEvent, aggregateWantsTools, lifecycle, ...(auth ? { auth } : {}) };
+      // keepAlive (or the idle timeout switched off) still brings the Deployment
+      // up on start, so a server left at zero comes back; it just never sleeps.
+      if (cfg.keepAlive || this.idleTimeoutMs <= 0) return new ManagedServer(name, cfg, common);
+      return new ManagedServer(name, cfg, {
+        ...common,
+        onDemand: true,
+        idleMs: cfg.idleMinutes !== undefined ? cfg.idleMinutes * 60_000 : this.idleTimeoutMs,
+        // A cold start is a scale-up plus a handshake: the wake must outlast the readiness wait.
+        wakeTimeoutMs: Math.max(this.options.wakeTimeoutMs ?? WAKE_TIMEOUT_MS, cfg.kubernetes.readyTimeoutMs + 15_000),
+        persist: server => this.persist(server)
+      });
+    }
     if ((cfg.kind !== 'stdio' && cfg.kind !== 'docker') || cfg.keepAlive || this.idleTimeoutMs <= 0) {
       const auth = cfg.kind === 'remote' ? this.options.upstreamAuth?.for(name, cfg) : undefined;
       return new ManagedServer(name, cfg, { onUpstreamEvent, aggregateWantsTools, ...(auth ? { auth } : {}) });
@@ -1107,6 +1177,9 @@ export class Supervisor {
         const entry = this.options.cache?.get(name, ToolCache.fingerprint(cfg));
         if (entry) {
           server.hydrate(entry);
+          // A hub that restarts believes this server is asleep, so its workload
+          // must be too; queued ahead of any wake, so a request still wins.
+          void server.releaseWorkload();
           console.log(`[${name}] sleeping (on demand, ${entry.tools.length} tools cached)`);
           return Promise.resolve();
         }

@@ -64,6 +64,23 @@ export const OAUTH_MODES = new Set(['static', 'dcr', 'cimd']);
 export const OAUTH_GRANTS = new Set(['authorization_code', 'client_credentials']);
 export const OAUTH_CLIENT_AUTH = new Set(['client_secret_basic', 'client_secret_post', 'private_key_jwt']);
 
+/**
+ * The Deployment behind a remote server, when the hub may scale it.
+ *
+ * With this block the server is on-demand like a stdio child or a sandbox: it
+ * sleeps after the idle timeout — its Deployment goes to zero replicas — and the
+ * first request after that scales it up again and waits for a ready replica.
+ */
+export interface KubernetesScaleConfig {
+  deployment: string;
+  /** Absent means the namespace the hub itself runs in. */
+  namespace?: string;
+  /** Replicas to scale up to; the Deployment's own spec is not consulted. */
+  replicas: number;
+  /** How long a scale-up may take before the start counts as failed. */
+  readyTimeoutMs: number;
+}
+
 export interface RemoteServerConfig extends ToolFilterConfig, PassthroughConfig, SubscriptionsConfig, UnlockConfig {
   kind: 'remote';
   transport: 'http' | 'sse';
@@ -72,6 +89,12 @@ export interface RemoteServerConfig extends ToolFilterConfig, PassthroughConfig,
   hub: boolean;
   /** Absent means the upstream is reached with `headers` alone, as before. */
   oauth?: UpstreamOAuthConfig;
+  /** Absent means the hub does not manage the lifetime of the upstream. */
+  kubernetes?: KubernetesScaleConfig;
+  /** Only with `kubernetes`: exempts the server from sleeping. */
+  keepAlive?: boolean;
+  /** Only with `kubernetes`: per-server idle window. */
+  idleMinutes?: number;
 }
 
 /**
@@ -209,7 +232,7 @@ const COMMON_KEYS = ['type', 'hub', 'allowTools', 'denyTools', 'passthrough', 's
 const LIFECYCLE_KEYS = ['keepAlive', 'idleMinutes'];
 const KNOWN_KEYS: Record<ServerConfig['kind'], ReadonlySet<string>> = {
   stdio: new Set([...COMMON_KEYS, ...LIFECYCLE_KEYS, 'command', 'args', 'env']),
-  remote: new Set([...COMMON_KEYS, 'url', 'headers', 'oauth']),
+  remote: new Set([...COMMON_KEYS, ...LIFECYCLE_KEYS, 'url', 'headers', 'oauth', 'kubernetes']),
   docker: new Set([
     ...COMMON_KEYS,
     ...LIFECYCLE_KEYS,
@@ -493,9 +516,56 @@ function parseUnlock(name: string, entry: Record<string, unknown>): UnlockConfig
 function rejectLifecycle(name: string, entry: Record<string, unknown>, kind: string): void {
   for (const field of ['keepAlive', 'idleMinutes']) {
     if (entry[field] !== undefined) {
-      throw new ConfigError(`Server "${name}": "${field}" is only supported on stdio and docker servers — the hub does not manage the lifetime of ${kind} servers`);
+      const hint = kind === 'remote' ? ' (and on http/sse servers that have a "kubernetes" block)' : '';
+      throw new ConfigError(`Server "${name}": "${field}" is only supported on stdio and docker servers${hint} — the hub does not manage the lifetime of ${kind} servers`);
     }
   }
+}
+
+function rejectKubernetes(name: string, entry: Record<string, unknown>, kind: string): void {
+  if (entry.kubernetes !== undefined) {
+    throw new ConfigError(`Server "${name}": "kubernetes" is only supported on http and sse servers, not on ${kind} servers`);
+  }
+}
+
+const KUBERNETES_KEYS = new Set(['deployment', 'namespace', 'replicas', 'readyTimeoutSeconds']);
+const DNS_LABEL = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+const DNS_SUBDOMAIN = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/;
+
+/** `kubernetes`, parsed strictly: a typo must not leave a Deployment unmanaged without a word. */
+function parseKubernetes(name: string, entry: Record<string, unknown>): KubernetesScaleConfig | undefined {
+  const value = entry.kubernetes;
+  if (value === undefined) return undefined;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new ConfigError(`Server "${name}": "kubernetes" must be an object with a "deployment"`);
+  }
+  const fields = value as Record<string, unknown>;
+  const unknown = Object.keys(fields).filter(key => !KUBERNETES_KEYS.has(key));
+  if (unknown.length > 0) {
+    throw new ConfigError(`Server "${name}": unknown "kubernetes" field(s) ${unknown.map(key => JSON.stringify(key)).join(', ')} (supported: ${[...KUBERNETES_KEYS].join(', ')})`);
+  }
+  const deployment = fields.deployment;
+  if (typeof deployment !== 'string' || deployment.length > 253 || !DNS_SUBDOMAIN.test(deployment)) {
+    throw new ConfigError(`Server "${name}": "kubernetes.deployment" must be the name of a Deployment`);
+  }
+  const namespace = fields.namespace;
+  if (namespace !== undefined && (typeof namespace !== 'string' || namespace.length > 63 || !DNS_LABEL.test(namespace))) {
+    throw new ConfigError(`Server "${name}": "kubernetes.namespace" must be a namespace name`);
+  }
+  const replicas = fields.replicas ?? 1;
+  if (!Number.isSafeInteger(replicas) || (replicas as number) < 1 || (replicas as number) > 50) {
+    throw new ConfigError(`Server "${name}": "kubernetes.replicas" must be a whole number from 1 to 50`);
+  }
+  const readySeconds = fields.readyTimeoutSeconds ?? 120;
+  if (!Number.isSafeInteger(readySeconds) || (readySeconds as number) < 5 || (readySeconds as number) > 900) {
+    throw new ConfigError(`Server "${name}": "kubernetes.readyTimeoutSeconds" must be a whole number from 5 to 900`);
+  }
+  return {
+    deployment,
+    ...(namespace !== undefined ? { namespace: namespace as string } : {}),
+    replicas: replicas as number,
+    readyTimeoutMs: (readySeconds as number) * 1000
+  };
 }
 
 function parseDockerServer(name: string, entry: Record<string, unknown>, expand: ExpandFn, hub: boolean): DockerServerConfig {
@@ -628,16 +698,22 @@ function parseServer(name: string, entry: Record<string, unknown>, env: NodeJS.P
   if (type !== undefined && typeof type !== 'string') {
     throw new ConfigError(`Server "${name}": "type" must be a string`);
   }
-  if (type === 'docker') return { ...parseDockerServer(name, entry, expand, hub), ...toolFilter };
+  if (type === 'docker') {
+    rejectKubernetes(name, entry, 'docker');
+    return { ...parseDockerServer(name, entry, expand, hub), ...toolFilter };
+  }
   if (type === 'unix' || type === 'tcp') {
     rejectLifecycle(name, entry, type);
+    rejectKubernetes(name, entry, type);
     return { ...parseSocketServer(name, entry, type, expand, hub), ...toolFilter };
   }
 
   const isRemote = (typeof type === 'string' && type !== 'stdio') || entry.url !== undefined;
 
   if (isRemote) {
-    rejectLifecycle(name, entry, 'remote');
+    const kubernetes = parseKubernetes(name, entry);
+    // keepAlive and idleMinutes mean something only where the hub manages the lifetime.
+    if (!kubernetes) rejectLifecycle(name, entry, 'remote');
     if (typeof type === 'string' && type !== 'stdio' && !REMOTE_TYPES.has(type)) {
       throw new ConfigError(`Server "${name}": unknown type "${type}" (supported: stdio, http, sse, docker, unix, tcp)`);
     }
@@ -664,9 +740,12 @@ function parseServer(name: string, entry: Record<string, unknown>, env: NodeJS.P
       headers: expandRecord(headers, expand),
       hub,
       ...toolFilter,
-      ...(oauth ? { oauth } : {})
+      ...(oauth ? { oauth } : {}),
+      ...(kubernetes ? { kubernetes, ...parseLifecycle(name, entry) } : {})
     };
   }
+
+  rejectKubernetes(name, entry, 'stdio');
 
   if (typeof entry.command !== 'string' || entry.command.length === 0) {
     throw new ConfigError(`Server "${name}" is missing a "command" string`);

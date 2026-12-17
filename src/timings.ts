@@ -71,3 +71,9 @@ export const UNLOCK_SWEEP_INTERVAL_MS = positiveIntegerEnv('MCP_UNLOCK_SWEEP_INT
  * sleep": that is `IDLE_TIMEOUT_MINUTES=0`, and it already has a meaning.
  */
 export const IDLE_TIMEOUT_MS = nonNegativeIntegerEnv('IDLE_TIMEOUT_MS', 0);
+
+/** How often a freshly scaled-up Deployment is polled until a replica is ready. */
+export const KUBERNETES_POLL_INTERVAL_MS = positiveIntegerEnv('MCP_KUBERNETES_POLL_INTERVAL_MS', 1_000);
+
+/** How long one Kubernetes API request may take before it counts as failed. */
+export const KUBERNETES_REQUEST_TIMEOUT_MS = positiveIntegerEnv('MCP_KUBERNETES_REQUEST_TIMEOUT_MS', 15_000);
