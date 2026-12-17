@@ -23,6 +23,7 @@ import { DockerClient, parseSandboxDockerHost } from './sandbox/docker-client.js
 import type { AuthStore } from './auth/store.js';
 import { UpstreamAuth, UpstreamLoginRequiredError } from './upstream/auth.js';
 import { boundedRedirectFetch } from './upstream/redirects.js';
+import { attachMcpParamHeaders, withMcpParamHeaders } from './upstream/param-headers.js';
 import { ToolCache } from './tool-cache.js';
 import type { ToolCacheEntry } from './tool-cache.js';
 import { filterTools, hasToolFilter, unmatchedPatterns } from './tool-filter.js';
@@ -84,7 +85,11 @@ const SESSION_LOST_CODES: ReadonlySet<number> = new Set([-32000, -32001]);
  * most three: the platform would otherwise follow a `Location` anywhere,
  * headers and body included. See `boundedRedirectFetch`.
  */
-function buildRemoteTransport(config: RemoteServerConfig, auth?: UpstreamAuth): Transport {
+function buildRemoteTransport(
+  config: RemoteServerConfig,
+  auth: UpstreamAuth | undefined,
+  getTools: () => readonly Tool[]
+): Transport {
   const url = new URL(config.url);
   const headers = config.headers;
   if (auth) {
@@ -93,7 +98,7 @@ function buildRemoteTransport(config: RemoteServerConfig, auth?: UpstreamAuth): 
     // would carry them to the authorization server as well, because the fetch
     // it uses for tokens is the same object. The auth manager's own fetch adds
     // the configured headers to upstream requests only.
-    const guarded = auth.createFetch();
+    const guarded = withMcpParamHeaders(auth.createFetch(), getTools);
     return config.transport === 'sse'
       ? new SSEClientTransport(url, { authProvider: auth.provider(), fetch: guarded })
       : new StreamableHTTPClientTransport(url, { authProvider: auth.provider(), fetch: guarded });
@@ -104,6 +109,8 @@ function buildRemoteTransport(config: RemoteServerConfig, auth?: UpstreamAuth): 
     for (const [key, value] of Object.entries(headers)) {
       if (!merged.has(key)) merged.set(key, value);
     }
+    const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    if (method === 'POST') attachMcpParamHeaders(merged, init?.body, getTools());
     return fetch(input, { ...init, headers: merged });
   });
   if (config.transport === 'sse') {
@@ -407,7 +414,7 @@ export class ManagedServer {
   private buildTransport(): Transport {
     switch (this.config.kind) {
       case 'remote':
-        return buildRemoteTransport(this.config, this.options.auth);
+        return buildRemoteTransport(this.config, this.options.auth, () => this.tools);
       case 'socket':
         return new SocketTransport(this.config);
       case 'docker':
