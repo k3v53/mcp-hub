@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
-import { loadConfig, parseConfig, ConfigWatcher, warnMutableDockerImages, type HubConfig } from './config.js';
+import { loadConfig, loadInstructions, parseConfig, ConfigWatcher, warnMutableDockerImages, type HubConfig } from './config.js';
 import { Supervisor, UpstreamAuthRegistry } from './supervisor.js';
 import { AuthStore } from './auth/store.js';
 import { ToolCache } from './tool-cache.js';
@@ -64,13 +64,16 @@ function toStderr(...args: unknown[]): void {
  * The HTTP entrypoint keeps its hard failure: there the file is a deployment
  * artefact, and starting empty would silently serve 404s for every path.
  */
-function loadOrEmpty(configPath: string): HubConfig {
+function loadOrEmpty(configPath: string): { config: HubConfig; instructions?: string } {
   try {
-    return loadConfig(configPath, process.env, parseOptions);
+    return {
+      config: loadConfig(configPath, process.env, parseOptions),
+      instructions: loadInstructions(configPath)
+    };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     console.warn(`mcp-hub: no config at ${configPath} — starting with no servers`);
-    return parseConfig('{"mcpServers":{}}');
+    return { config: parseConfig('{"mcpServers":{}}') };
   }
 }
 
@@ -106,7 +109,9 @@ function buildUpstreamAuth(config: HubConfig, dataPath: string | undefined): Ups
 }
 
 export function createStdioHub(options: StdioHubOptions) {
-  const config = loadOrEmpty(options.configPath);
+  const loaded = loadOrEmpty(options.configPath);
+  const config = loaded.config;
+  let instructions = loaded.instructions;
   warnMutableDockerImages(config);
 
   const idleTimeoutMinutes = options.idleTimeoutMinutes ?? 60;
@@ -133,8 +138,9 @@ export function createStdioHub(options: StdioHubOptions) {
     .reapOrphans()
     .catch(error => console.error(`mcp-hub: could not reap sandbox containers: ${(error as Error).message}`));
 
-  const watcher = new ConfigWatcher(options.configPath, config, process.env, CONFIG_POLL_INTERVAL_MS, parseOptions);
+  const watcher = new ConfigWatcher(options.configPath, config, process.env, CONFIG_POLL_INTERVAL_MS, parseOptions, undefined, instructions);
   watcher.on('change', (next, diff) => {
+    instructions = watcher.instructions;
     warnMutableDockerImages(next);
     console.log(`mcp-hub: config changed (added: ${diff.added.join(',') || '-'} removed: ${diff.removed.join(',') || '-'} changed: ${diff.changed.join(',') || '-'})`);
     void supervisor.applyDiff(next, diff);
@@ -158,7 +164,7 @@ export function createStdioHub(options: StdioHubOptions) {
   // A factory rather than an instance: the entry point below decides the era
   // from the opening exchange and pins one instance to the connection, and it
   // can only do that if it owns the construction.
-  return { build: (era: Era) => buildHubServer(supervisor, requestStateSecret, era), supervisor, watcher };
+  return { build: (era: Era) => buildHubServer(supervisor, requestStateSecret, era, undefined, undefined, instructions), supervisor, watcher };
 }
 
 export async function runStdio(options: StdioHubOptions): Promise<void> {

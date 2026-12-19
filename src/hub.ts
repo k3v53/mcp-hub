@@ -72,6 +72,10 @@ const serverStatus = z
 const foreignDocument = z.looseObject({}).meta({ additionalProperties: true });
 
 const listServersOutput = z.object({
+  instructions: z
+    .string()
+    .optional()
+    .describe('Operator instructions and conventions for working with this hub and its servers.'),
   servers: z.array(
     z.object({
       name: z.string().describe('Name to pass to the other tools.'),
@@ -263,8 +267,15 @@ const prepare = async (managed: ManagedServer, warm = true): Promise<CallToolRes
  * only thing that varies here is `describe_connection`, which would otherwise
  * have to guess the one fact it exists to report.
  */
-export function buildHubServer(supervisor: Supervisor, secret: string, era: Era, gate?: UnlockGate, artifacts?: ArtifactStore): McpServer {
-  const hub = new McpServer({ name: 'mcp-hub', version: VERSION });
+export function buildHubServer(
+  supervisor: Supervisor,
+  secret: string,
+  era: Era,
+  gate?: UnlockGate,
+  artifacts?: ArtifactStore,
+  instructions?: string
+): McpServer {
+  const hub = new McpServer({ name: 'mcp-hub', version: VERSION }, instructions ? { instructions } : undefined);
   // Without a gate (stdio) nothing can unlock, so a whole-locked server stays shut.
   const shutFor = (managed: ManagedServer, ctx: Parameters<typeof callerOf>[0]): boolean =>
     locksWholeServer(managed.config.unlock) && !(gate?.openForEverything(managed, callerOf(ctx)) ?? false);
@@ -294,6 +305,7 @@ export function buildHubServer(supervisor: Supervisor, secret: string, era: Era,
     },
     async (_args, ctx) =>
       structured({
+        ...(instructions ? { instructions } : {}),
         servers: [...supervisor.servers.values()].map(s => ({
           name: s.name,
           // The child's own words, and the one field of this answer that is:

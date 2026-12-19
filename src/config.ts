@@ -794,6 +794,29 @@ export function parseConfig(json: string, env: NodeJS.ProcessEnv = process.env, 
   return result;
 }
 
+export function parseInstructions(json: string): string | undefined {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(json);
+  } catch (error) {
+    throw new ConfigError(`Config is not valid JSON: ${(error as Error).message}`);
+  }
+  if (typeof raw !== 'object' || raw === null) {
+    throw new ConfigError('Config must be a JSON object');
+  }
+  const value = (raw as Record<string, unknown>).instructions;
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw new ConfigError('Config: "instructions" must be a string');
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function loadInstructions(filePath: string): string | undefined {
+  return parseInstructions(fs.readFileSync(filePath, 'utf8'));
+}
+
 export function loadConfig(filePath: string, env: NodeJS.ProcessEnv = process.env, options?: ParseOptions): HubConfig {
   return parseConfig(fs.readFileSync(filePath, 'utf8'), env, options);
 }
@@ -850,7 +873,8 @@ export class ConfigWatcher extends EventEmitter {
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly pollIntervalMs = CONFIG_POLL_INTERVAL_MS,
     private readonly parseOptions?: ParseOptions,
-    private readonly validate?: (config: HubConfig) => void
+    private readonly validate?: (config: HubConfig) => void,
+    public instructions?: string
   ) {
     super();
   }
@@ -878,8 +902,10 @@ export class ConfigWatcher extends EventEmitter {
 
   private reload(): void {
     let next: HubConfig;
+    let nextInstructions: string | undefined;
     try {
       next = loadConfig(this.filePath, this.env, this.parseOptions);
+      nextInstructions = loadInstructions(this.filePath);
       this.validate?.(next);
     } catch (error) {
       // Keep running with the previous config; a broken edit must not take the hub down.
@@ -887,8 +913,10 @@ export class ConfigWatcher extends EventEmitter {
       return;
     }
     const diff = diffConfigs(this.current, next);
-    if (diff.added.length === 0 && diff.removed.length === 0 && diff.changed.length === 0 && !diff.retuned) return;
+    const instructionsChanged = nextInstructions !== this.instructions;
+    if (diff.added.length === 0 && diff.removed.length === 0 && diff.changed.length === 0 && !diff.retuned && !instructionsChanged) return;
     this.current = next;
+    this.instructions = nextInstructions;
     this.emit('change', next, diff);
   }
 
