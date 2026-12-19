@@ -108,7 +108,7 @@ describe('the diagnostics switch', () => {
     // would make all of them wrong at once.
     const client = await connect('auto');
     const names = (await client.listTools()).tools.map(tool => tool.name).toSorted();
-    expect(names).toEqual(['call_tool', 'get_tool_schema', 'list_servers', 'list_tools', 'sleep_server', 'wake_server']);
+    expect(names).toEqual(['call_tool', 'get_tool_schema', 'list_servers', 'list_tools', 'search_tools', 'sleep_server', 'wake_server']);
     await client.close();
   });
 
@@ -117,17 +117,17 @@ describe('the diagnostics switch', () => {
     const client = await connect('auto');
     const names = (await client.listTools()).tools.map(tool => tool.name);
     expect(names).toContain('describe_connection');
-    expect(names).toHaveLength(7);
+    expect(names).toHaveLength(8);
     await client.close();
   });
 
   it('is read per request, so the six come back when it goes away', async () => {
     process.env.MCP_DIAGNOSTICS = 'true';
     const client = await connect('auto');
-    expect((await client.listTools()).tools).toHaveLength(7);
+    expect((await client.listTools()).tools).toHaveLength(8);
 
     delete process.env.MCP_DIAGNOSTICS;
-    expect((await client.listTools()).tools).toHaveLength(6);
+    expect((await client.listTools()).tools).toHaveLength(7);
     await client.close();
   });
 });

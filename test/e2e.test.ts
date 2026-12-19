@@ -797,7 +797,7 @@ describe('/hub aggregate', () => {
   it('exposes exactly the six meta-tools', async () => {
     const client = await mcpClient('/hub', accessToken);
     const tools = await client.listTools();
-    expect(tools.tools.map(t => t.name).toSorted()).toEqual(['call_tool', 'get_tool_schema', 'list_servers', 'list_tools', 'sleep_server', 'wake_server']);
+    expect(tools.tools.map(t => t.name).toSorted()).toEqual(['call_tool', 'get_tool_schema', 'list_servers', 'list_tools', 'search_tools', 'sleep_server', 'wake_server']);
     await client.close();
   });
 

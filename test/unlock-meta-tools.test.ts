@@ -50,7 +50,7 @@ describe('a hub that locks nothing', () => {
       const names = (await client.listTools()).tools.map(tool => tool.name);
       expect(names).not.toContain('request_unlock');
       expect(names).not.toContain('lock_server');
-      expect(names).toHaveLength(6);
+      expect(names).toHaveLength(7);
       await client.close();
     } finally {
       await stop();
@@ -86,9 +86,9 @@ describe('a hub that locks servers', () => {
     const byName = async () =>
       Object.fromEntries((structured(await client.callTool({ name: 'list_servers', arguments: {} })).servers as Array<Record<string, unknown>>).map(s => [s.name, s]));
     let servers = await byName();
-    expect(servers.listed).toMatchObject({ locked: true, lockedTools: ['get-sum', 'get-env'] });
+    expect(servers.listed).toMatchObject({ locked: true, lockedToolCount: 2 });
     expect(servers.whole).toMatchObject({ locked: true });
-    expect(servers.whole).not.toHaveProperty('lockedTools');
+    expect(servers.whole).not.toHaveProperty('lockedToolCount');
     expect(servers.plain).not.toHaveProperty('locked');
     const until = Date.now() + 600_000;
     started.hub.store.addUnlockGrant({ server: 'whole', clientId, kind: 'window', grantedAt: Date.now(), expiresAt: until, by: 'cli' });

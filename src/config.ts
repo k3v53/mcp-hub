@@ -20,7 +20,14 @@ import { CONFIG_POLL_INTERVAL_MS } from './timings.js';
  * local server from on-demand lifecycling) and `idleMinutes` (per-server
  * override of the global idle timeout).
  */
-export interface StdioServerConfig extends ToolFilterConfig, PassthroughConfig, SubscriptionsConfig, UnlockConfig {
+export interface ServerMetaConfig {
+  /** Optional custom description overriding the upstream server title/name in /hub. */
+  description?: string;
+  /** Optional tags used by hub search_tools to improve matching without bloating list_servers. */
+  tags?: string[];
+}
+
+export interface StdioServerConfig extends ToolFilterConfig, ServerMetaConfig, PassthroughConfig, SubscriptionsConfig, UnlockConfig {
   kind: 'stdio';
   command: string;
   args: string[];
@@ -81,7 +88,7 @@ export interface KubernetesScaleConfig {
   readyTimeoutMs: number;
 }
 
-export interface RemoteServerConfig extends ToolFilterConfig, PassthroughConfig, SubscriptionsConfig, UnlockConfig {
+export interface RemoteServerConfig extends ToolFilterConfig, ServerMetaConfig, PassthroughConfig, SubscriptionsConfig, UnlockConfig {
   kind: 'remote';
   transport: 'http' | 'sse';
   url: string;
@@ -110,7 +117,7 @@ export interface RemoteServerConfig extends ToolFilterConfig, PassthroughConfig,
  * (the hub supervises). A knob that can only weaken the sandbox is a knob the
  * policy would have to defend.
  */
-export interface DockerServerConfig extends ToolFilterConfig, PassthroughConfig, SubscriptionsConfig, UnlockConfig {
+export interface DockerServerConfig extends ToolFilterConfig, ServerMetaConfig, PassthroughConfig, SubscriptionsConfig, UnlockConfig {
   kind: 'docker';
   image: string;
   /** `never` (default) fails when the image is absent; `missing` lets the hub pull it. */
@@ -151,7 +158,7 @@ export interface DockerServerConfig extends ToolFilterConfig, PassthroughConfig,
  * started by whoever owns the Compose file, and the hub needs no Docker access
  * at all. A Unix socket in a shared volume even works with `network_mode: none`.
  */
-export interface SocketServerConfig extends ToolFilterConfig, PassthroughConfig, SubscriptionsConfig, UnlockConfig {
+export interface SocketServerConfig extends ToolFilterConfig, ServerMetaConfig, PassthroughConfig, SubscriptionsConfig, UnlockConfig {
   kind: 'socket';
   transport: 'unix' | 'tcp';
   socketPath?: string;
@@ -230,7 +237,7 @@ export interface ParseOptions {
   warn?: (message: string) => void;
 }
 
-const COMMON_KEYS = ['type', 'hub', 'allowTools', 'denyTools', 'passthrough', 'subscriptions', 'unlock'];
+const COMMON_KEYS = ['type', 'hub', 'description', 'tags', 'allowTools', 'denyTools', 'passthrough', 'subscriptions', 'unlock'];
 const LIFECYCLE_KEYS = ['keepAlive', 'idleMinutes'];
 const KNOWN_KEYS: Record<ServerConfig['kind'], ReadonlySet<string>> = {
   stdio: new Set([...COMMON_KEYS, ...LIFECYCLE_KEYS, 'command', 'args', 'env']),
@@ -688,10 +695,27 @@ function parseSocketServer(name: string, entry: Record<string, unknown>, type: '
   return { kind: 'socket', transport: 'tcp', host: expand(entry.host), port: port as number, hub };
 }
 
+function parseServerMeta(name: string, entry: Record<string, unknown>): ServerMetaConfig {
+  const out: ServerMetaConfig = {};
+  if (entry.description !== undefined) {
+    if (typeof entry.description !== 'string') {
+      throw new ConfigError(`Server "${name}": "description" must be a string`);
+    }
+    const trimmed = entry.description.trim();
+    if (trimmed.length > 0) out.description = trimmed;
+  }
+  if (entry.tags !== undefined) {
+    const rawTags = requireStringArray(name, 'tags', entry.tags);
+    const cleaned = rawTags.map(t => t.trim()).filter(t => t.length > 0);
+    if (cleaned.length > 0) out.tags = cleaned;
+  }
+  return out;
+}
+
 function parseServer(name: string, entry: Record<string, unknown>, env: NodeJS.ProcessEnv, options?: ParseOptions): ServerConfig {
   const expand = expanderFor(env, options);
   const hub = entry.hub !== false;
-  const toolFilter = { ...parseToolFilter(name, entry), ...parsePassthrough(name, entry), ...parseSubscriptions(name, entry), ...parseUnlock(name, entry) };
+  const toolFilter = { ...parseToolFilter(name, entry), ...parseServerMeta(name, entry), ...parsePassthrough(name, entry), ...parseSubscriptions(name, entry), ...parseUnlock(name, entry) };
   if (entry.hub !== undefined && typeof entry.hub !== 'boolean') {
     throw new ConfigError(`Server "${name}": "hub" must be a boolean`);
   }
@@ -840,8 +864,10 @@ export interface ConfigDiff {
 }
 
 /** Only the presence of `unlock` restarts a child, not its contents. */
+/** Only the presence of `unlock` restarts a child, and metadata (`description`, `tags`) hot-reloads in place. */
 export function restartFingerprint(config: ServerConfig): string {
-  return JSON.stringify(config.unlock === undefined ? config : { ...config, unlock: true });
+  const { description: _description, tags: _tags, ...rest } = config;
+  return JSON.stringify(rest.unlock === undefined ? rest : { ...rest, unlock: true });
 }
 
 export function diffConfigs(before: HubConfig, after: HubConfig): ConfigDiff {
