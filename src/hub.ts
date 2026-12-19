@@ -12,6 +12,7 @@ import { callerOf } from './unlock/gate.js';
 import type { UnlockGate } from './unlock/gate.js';
 import { locksTool, locksWholeServer } from './unlock/policy.js';
 import { MAX_CHILD_DESCRIPTION_CHARS, MAX_CHILD_ERROR_CHARS, MAX_CHILD_TITLE_CHARS, childText } from './child-text.js';
+import type { ArtifactStore } from './artifacts.js';
 
 /**
  * A meta-tool answer, in both channels at once.
@@ -262,7 +263,7 @@ const prepare = async (managed: ManagedServer, warm = true): Promise<CallToolRes
  * only thing that varies here is `describe_connection`, which would otherwise
  * have to guess the one fact it exists to report.
  */
-export function buildHubServer(supervisor: Supervisor, secret: string, era: Era, gate?: UnlockGate): McpServer {
+export function buildHubServer(supervisor: Supervisor, secret: string, era: Era, gate?: UnlockGate, artifacts?: ArtifactStore): McpServer {
   const hub = new McpServer({ name: 'mcp-hub', version: VERSION });
   // Without a gate (stdio) nothing can unlock, so a whole-locked server stays shut.
   const shutFor = (managed: ManagedServer, ctx: Parameters<typeof callerOf>[0]): boolean =>
@@ -458,7 +459,8 @@ export function buildHubServer(supervisor: Supervisor, secret: string, era: Era,
           ctx,
           secret,
           via: 'hub',
-          admitted
+          admitted,
+          artifacts
         });
       } catch (error) {
         // Aggregate semantics: every failure here is a tool result, never a

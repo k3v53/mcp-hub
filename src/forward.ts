@@ -7,6 +7,7 @@ import type { ManagedServer } from './supervisor.js';
 import { relay, type ClientResultSchema } from './relay.js';
 import { loggableToolName } from './tool-filter.js';
 import { locksTool } from './unlock/policy.js';
+import { transformToolResult, type ArtifactStore } from './artifacts.js';
 import {
   REFUSAL_REASON,
   STATE_TTL_MS,
@@ -86,6 +87,8 @@ export interface ForwardToolCall {
   via: ForwardRoute;
   /** Set once the unlock gate admitted this call. */
   admitted?: boolean;
+  /** Optional artifact store for text-only client fallbacks. */
+  artifacts?: ArtifactStore;
 }
 
 /**
@@ -115,7 +118,8 @@ export async function forwardToolCall({
   ctx,
   secret,
   via,
-  admitted
+  admitted,
+  artifacts
 }: ForwardToolCall): Promise<CallToolResult | InputRequiredResult> {
   if (!admitted && locksTool(managed.config.unlock, tool)) throw new Error(`Server "${managed.name}" is locked`);
   // Before condition 3 is even readable: the era is negotiated by the child's
@@ -152,7 +156,7 @@ export async function forwardToolCall({
     // connector that can never be asked is the fallback text inside a tool
     // result — visible to whoever made that one call, and to nobody else.
     if (decision.refusal) noteRefusal(managed.name, ctx.http?.authInfo?.clientId ?? '', decision.refusal);
-    return (await send(params, CallToolResultSchema)) as CallToolResult;
+    return transformToolResult((await send(params, CallToolResultSchema)) as CallToolResult, artifacts);
   }
 
   const binding = { server: managed.name, tool, clientId: ctx.http?.authInfo?.clientId ?? '', via };
@@ -193,7 +197,7 @@ export async function forwardToolCall({
     | CallToolResult
     | InputRequiredResult;
 
-  if (!isInputRequiredResult(result)) return result;
+  if (!isInputRequiredResult(result)) return transformToolResult(result, artifacts);
 
   const { requests, dropped } = sanitiseInputRequests(result.inputRequests, managed.name);
   if (dropped.length > 0) {

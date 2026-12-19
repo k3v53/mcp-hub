@@ -9,9 +9,14 @@
 export const MAX_TOOL_LIST_PAGES = 100;
 export const MAX_TOOLS = 10_000;
 export const MAX_TOOL_METADATA_BYTES = 16 * 1024 * 1024;
-export const MAX_FORWARDED_RESULT_BYTES = 8 * 1024 * 1024;
+export const DEFAULT_MAX_FORWARDED_RESULT_BYTES = 8 * 1024 * 1024;
+export const MAX_FORWARDED_RESULT_BYTES = positiveIntegerEnv('MCP_MAX_FORWARDED_RESULT_BYTES', DEFAULT_MAX_FORWARDED_RESULT_BYTES);
 export const DEFAULT_CALL_TIMEOUT_MS = 5 * 60_000;
 export const DEFAULT_MAX_CALL_MS = 30 * 60_000;
+export const ARTIFACT_FALLBACK = booleanEnv('MCP_ARTIFACT_FALLBACK', false);
+export const ARTIFACT_MAX_MEMORY_BYTES = positiveIntegerEnv('MCP_ARTIFACT_MAX_MEMORY_MB', 64) * 1024 * 1024;
+export const ARTIFACT_TTL_MS = positiveIntegerEnv('MCP_ARTIFACT_TTL_MINUTES', 120) * 60_000;
+export const ARTIFACT_TEXT_INLINE_MAX_BYTES = positiveIntegerEnv('MCP_ARTIFACT_TEXT_INLINE_MAX_BYTES', 200 * 1024);
 
 /** The longest delay a Node timer holds; a larger one fires after 1 ms. */
 export const MAX_TIMER_MS = 2 ** 31 - 1;

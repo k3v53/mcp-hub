@@ -33,6 +33,8 @@ import { UnlockGate } from './unlock/gate.js';
 import { createUnlockRoutes } from './unlock/routes.js';
 import { describeLock } from './unlock/policy.js';
 import { UnlockRuntime } from './unlock/runtime.js';
+import { ArtifactStore, createArtifactRoutes, parsePathMaps } from './artifacts.js';
+import { ARTIFACT_FALLBACK, ARTIFACT_MAX_MEMORY_BYTES, ARTIFACT_TEXT_INLINE_MAX_BYTES, ARTIFACT_TTL_MS } from './mcp-limits.js';
 import type { HubConfig } from './config.js';
 
 export interface HubOptions {
@@ -170,7 +172,25 @@ export async function createHub(options: HubOptions) {
     poke: () => unlockSweep.poke()
   });
   announceLocks(config);
-  const hubRoute = createRoute(era => buildHubServer(supervisor, store.cookieSecret, era, unlockGate).server, {
+  const artifactStore = ARTIFACT_FALLBACK
+    ? new ArtifactStore({
+        externalUrl,
+        secret: store.cookieSecret,
+        maxMemoryBytes: ARTIFACT_MAX_MEMORY_BYTES,
+        ttlMs: ARTIFACT_TTL_MS,
+        textInlineMaxBytes: ARTIFACT_TEXT_INLINE_MAX_BYTES,
+        dir: process.env.MCP_ARTIFACT_DIR || undefined,
+        pathMaps: parsePathMaps(process.env.MCP_ARTIFACT_PATH_MAPS)
+      })
+    : undefined;
+  if (artifactStore) {
+    artifactStore.startSweep();
+    console.log(
+      `mcp-hub: artifact fallback enabled (ttl=${Math.round(artifactStore.ttlMs / 60_000)}m, ` +
+        `storage=${process.env.MCP_ARTIFACT_DIR ? process.env.MCP_ARTIFACT_DIR : `ram:${Math.round(ARTIFACT_MAX_MEMORY_BYTES / (1024 * 1024))}MB`})`
+    );
+  }
+  const hubRoute = createRoute(era => buildHubServer(supervisor, store.cookieSecret, era, unlockGate, artifactStore).server, {
     label: '/hub',
     // Every child, because the aggregate's tool list spans all of them.
     onDemandChange: () => supervisor.reconcileAll()
@@ -294,6 +314,7 @@ export async function createHub(options: HubOptions) {
       poke: () => unlockSweep.poke()
     })
   );
+  if (artifactStore) app.use('/artifacts', createArtifactRoutes(artifactStore));
 
   // Registrations age out on a clock, not on traffic, so this cannot wait for
   // the next write to state.json — an idle hub would never clean up at all.
@@ -316,6 +337,7 @@ export async function createHub(options: HubOptions) {
   const stopMaintenance = () => {
     clearInterval(pruneTimer);
     unlockSweep.stop();
+    artifactStore?.stop();
     // The aggregate's handler holds whatever listen streams are open on /hub;
     // nothing else closes it, because it is not owned by a ManagedServer.
     void hubRoute.close().catch(() => {});
@@ -380,7 +402,7 @@ export async function createHub(options: HubOptions) {
       next(); // fall through to 404
       return;
     }
-    await serverRequestHandler(managed, store.cookieSecret, unlockGate)(req, res);
+    await serverRequestHandler(managed, store.cookieSecret, unlockGate, artifactStore)(req, res);
   };
 
   for (const route of ['/:name', '/:name/mcp']) {

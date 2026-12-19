@@ -10,6 +10,7 @@ import { forwardToolCall } from './forward.js';
 import { callerFromAuth, callerOf } from './unlock/gate.js';
 import type { UnlockGate } from './unlock/gate.js';
 import { locksTool, locksWholeServer } from './unlock/policy.js';
+import type { ArtifactStore } from './artifacts.js';
 import type { RouteChannel } from './subscriptions.js';
 import {
   KEEPALIVE_MS,
@@ -102,7 +103,7 @@ export function unknownToLockedServer(managed: ManagedServer, tool: string): boo
   return !managed.tools.some(t => t.name === tool);
 }
 
-function buildProxyServer(managed: ManagedServer, secret: string, era: Era, gate?: UnlockGate): Server {
+function buildProxyServer(managed: ManagedServer, secret: string, era: Era, gate?: UnlockGate, artifacts?: ArtifactStore): Server {
   const server = new Server(
     { name: managed.serverInfo?.name ?? managed.name, version: managed.serverInfo?.version ?? '0.0.0' },
     { capabilities: advertisedCapabilities(managed.capabilities, era, subscriptionsAllowed(managed.config)) }
@@ -175,7 +176,7 @@ function buildProxyServer(managed: ManagedServer, secret: string, era: Era, gate
       // The caller's params go on unchanged: a gateway that rewrote them would
       // be inventing a contract the child never agreed to.
       gate?.touch(managed.name, callerOf(ctx));
-      const result = await forwardToolCall({ managed, tool: req.params.name, params: req.params, ctx, secret, via: 'server', admitted });
+      const result = await forwardToolCall({ managed, tool: req.params.name, params: req.params, ctx, secret, via: 'server', admitted, artifacts });
       // A question for the person is not a tool result and has no schema to be
       // projected against.
       if (isInputRequiredResult(result)) return result;
@@ -379,9 +380,9 @@ export async function handleMcpRequest(route: McpRoute, req: Request, res: Respo
  * server. Held here rather than constructed per request because the handler
  * inside owns open subscription streams.
  */
-function routeFor(managed: ManagedServer, secret: string, gate?: UnlockGate): McpRoute {
+function routeFor(managed: ManagedServer, secret: string, gate?: UnlockGate, artifacts?: ArtifactStore): McpRoute {
   if (!managed.channel) {
-    managed.channel = createRoute(era => buildProxyServer(managed, secret, era, gate), {
+    managed.channel = createRoute(era => buildProxyServer(managed, secret, era, gate, artifacts), {
       label: `/${managed.name}`,
       onDemandChange: () => managed.reconcileSubscriptions(),
       allowSubscriptions: req =>
@@ -393,7 +394,7 @@ function routeFor(managed: ManagedServer, secret: string, gate?: UnlockGate): Mc
 }
 
 /** Express handler for /<name> and /<name>/mcp. */
-export function serverRequestHandler(managed: ManagedServer, secret: string, gate?: UnlockGate) {
+export function serverRequestHandler(managed: ManagedServer, secret: string, gate?: UnlockGate, artifacts?: ArtifactStore) {
   return async (req: Request, res: Response): Promise<void> => {
     if (managed.state !== 'up' || !managed.client) {
       if (!managed.onDemand) {
@@ -420,6 +421,6 @@ export function serverRequestHandler(managed: ManagedServer, secret: string, gat
     // from the cached capabilities — they survive the nap — and delivery
     // resumes when something actually wakes it. Waking on subscribe would undo
     // on-demand for every server anyone ever watched.
-    await handleMcpRequest(routeFor(managed, secret, gate), req, res);
+    await handleMcpRequest(routeFor(managed, secret, gate, artifacts), req, res);
   };
 }

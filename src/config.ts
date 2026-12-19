@@ -190,7 +190,9 @@ const RESERVED_NAMES = new Set([
   // would be reachable at /upstream and is too close for comfort.
   'upstream',
   // The pages that unlock a locked server.
-  'unlock'
+  'unlock',
+  // Signed fallback URLs for non-text tool results.
+  'artifacts'
 ]);
 const REMOTE_TYPES = new Set(['http', 'sse', 'streamable-http', 'streamable_http']);
 const SECRETS_NAME_PATTERN = /^[a-zA-Z0-9_-]+$/;
