@@ -23,6 +23,8 @@ import { CONFIG_POLL_INTERVAL_MS } from './timings.js';
 export interface ServerMetaConfig {
   /** Optional custom description overriding the upstream server title/name in /hub. */
   description?: string;
+  /** Optional usage instructions for this server, exposed in /hub list_servers and list_tools. */
+  instructions?: string;
   /** Optional tags used by hub search_tools to improve matching without bloating list_servers. */
   tags?: string[];
 }
@@ -237,7 +239,7 @@ export interface ParseOptions {
   warn?: (message: string) => void;
 }
 
-const COMMON_KEYS = ['type', 'hub', 'description', 'tags', 'allowTools', 'denyTools', 'passthrough', 'subscriptions', 'unlock'];
+const COMMON_KEYS = ['type', 'hub', 'description', 'instructions', 'tags', 'allowTools', 'denyTools', 'passthrough', 'subscriptions', 'unlock'];
 const LIFECYCLE_KEYS = ['keepAlive', 'idleMinutes'];
 const KNOWN_KEYS: Record<ServerConfig['kind'], ReadonlySet<string>> = {
   stdio: new Set([...COMMON_KEYS, ...LIFECYCLE_KEYS, 'command', 'args', 'env']),
@@ -704,6 +706,13 @@ function parseServerMeta(name: string, entry: Record<string, unknown>): ServerMe
     const trimmed = entry.description.trim();
     if (trimmed.length > 0) out.description = trimmed;
   }
+  if (entry.instructions !== undefined) {
+    if (typeof entry.instructions !== 'string') {
+      throw new ConfigError(`Server "${name}": "instructions" must be a string`);
+    }
+    const trimmed = entry.instructions.trim();
+    if (trimmed.length > 0) out.instructions = trimmed;
+  }
   if (entry.tags !== undefined) {
     const rawTags = requireStringArray(name, 'tags', entry.tags);
     const cleaned = rawTags.map(t => t.trim()).filter(t => t.length > 0);
@@ -864,9 +873,9 @@ export interface ConfigDiff {
 }
 
 /** Only the presence of `unlock` restarts a child, not its contents. */
-/** Only the presence of `unlock` restarts a child, and metadata (`description`, `tags`) hot-reloads in place. */
+/** Only the presence of `unlock` restarts a child, and metadata (`description`, `instructions`, `tags`) hot-reloads in place. */
 export function restartFingerprint(config: ServerConfig): string {
-  const { description: _description, tags: _tags, ...rest } = config;
+  const { description: _description, instructions: _instructions, tags: _tags, ...rest } = config;
   return JSON.stringify(rest.unlock === undefined ? rest : { ...rest, unlock: true });
 }
 

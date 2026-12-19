@@ -81,6 +81,7 @@ const listServersOutput = z.object({
     z.object({
       name: z.string().describe('Name to pass to the other tools.'),
       description: z.string().describe("Configured custom description if set, otherwise the child's own title/name."),
+      instructions: z.string().optional().describe('Operator usage instructions for this server, if configured.'),
       status: serverStatus,
       statusReason: z.string().optional().describe('Short reason when a server is down, unauthorized, or failed to wake.'),
       toolCount: z.number().int().describe('Tools this server offers through the hub, after its filter.'),
@@ -109,6 +110,7 @@ const lockServerOutput = z.object({ server: z.string(), locked: z.literal(true),
 
 const listToolsOutput = z.object({
   server: z.string(),
+  instructions: z.string().optional().describe('Operator usage instructions for this server, if configured.'),
   total: z.number().int().optional(),
   offset: z.number().int().optional(),
   limit: z.number().int().optional(),
@@ -355,6 +357,7 @@ export function buildHubServer(
           return {
             name: s.name,
             description: serverDisplayDescription(s),
+            ...(s.config.instructions ? { instructions: s.config.instructions } : {}),
             status: s.state,
             ...(reasonText ? { statusReason: reasonText } : {}),
             toolCount: s.tools.length,
@@ -370,7 +373,7 @@ export function buildHubServer(
     {
       title: 'Search tools across servers',
       description:
-        'Search tools across all exposed servers by server name/description/tags, tool name, tool description, and input schema fields (silently, without returning full schemas). ' +
+        'Search tools across all exposed servers by server name/description/instructions/tags, tool name, tool description, and input schema fields (silently, without returning full schemas). ' +
         'Returns compact paginated results. Prefer this over list_tools for large servers or when you do not know which server holds an action.',
       inputSchema: z.object({
         query: z.string().min(1).describe('Keywords to search for (e.g. "create invoice" or "account_id").'),
@@ -422,6 +425,7 @@ export function buildHubServer(
       const paginated = limit !== undefined || start > 0;
       return structured({
         server: managed.name,
+        ...(managed.config.instructions ? { instructions: managed.config.instructions } : {}),
         ...(paginated ? { total, offset: start, limit: limit ?? slice.length, hasMore, ...(hasMore ? { nextOffset: start + slice.length } : {}) } : {}),
         tools: slice.map(t => ({
           name: t.name,

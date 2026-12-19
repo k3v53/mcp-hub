@@ -21,15 +21,20 @@ function fakeServer(overrides: Partial<ManagedServer> & { name: string }): Manag
   } as ManagedServer;
 }
 
-describe('custom server descriptions and tags in config', () => {
-  it('parses description and tags and trims whitespace', () => {
+describe('custom server descriptions, instructions, and tags in config', () => {
+  it('parses description, instructions, and tags and trims whitespace', () => {
     const cfg = parseConfig(
       JSON.stringify({
         mcpServers: {
           finanzas: {
             url: 'https://example.test/mcp',
             description: '  MoneyMatter SOLO LECTURA  ',
+            instructions: '  Usar solo para consultas de saldos y gastos.  ',
             tags: [' finanzas ', '', 'lectura']
+          },
+          vacio: {
+            url: 'https://example.test/mcp2',
+            instructions: '   \n  '
           }
         }
       }),
@@ -37,22 +42,29 @@ describe('custom server descriptions and tags in config', () => {
     );
     const entry = cfg.get('finanzas')!;
     expect(entry.description).toBe('MoneyMatter SOLO LECTURA');
+    expect(entry.instructions).toBe('Usar solo para consultas de saldos y gastos.');
     expect(entry.tags).toEqual(['finanzas', 'lectura']);
+    expect(cfg.get('vacio')!.instructions).toBeUndefined();
   });
 
-  it('rejects non-string description or non-string-array tags', () => {
+  it('rejects non-string description/instructions or non-string-array tags', () => {
     expect(() =>
       parseConfig(JSON.stringify({ mcpServers: { a: { url: 'https://example.test/mcp', description: 123 } } }), {})
     ).toThrow('"description" must be a string');
+    expect(() =>
+      parseConfig(JSON.stringify({ mcpServers: { a: { url: 'https://example.test/mcp', instructions: true } } }), {})
+    ).toThrow('"instructions" must be a string');
     expect(() =>
       parseConfig(JSON.stringify({ mcpServers: { a: { url: 'https://example.test/mcp', tags: [1] } } }), {})
     ).toThrow('"tags"');
   });
 
-  it('treats description/tags changes as retuned without restarting the child', () => {
+  it('treats description/instructions/tags changes as retuned without restarting the child', () => {
     const before = parseConfig(JSON.stringify({ mcpServers: { a: { url: 'https://example.test/mcp', description: 'Old' } } }), {});
     const after = parseConfig(
-      JSON.stringify({ mcpServers: { a: { url: 'https://example.test/mcp', description: 'New', tags: ['tag1'] } } }),
+      JSON.stringify({
+        mcpServers: { a: { url: 'https://example.test/mcp', description: 'New', instructions: 'Read AGENTS.md first.', tags: ['tag1'] } }
+      }),
       {}
     );
     const diff = diffConfigs(before, after);
@@ -101,6 +113,7 @@ describe('searchHubTools', () => {
         headers: {},
         hub: true,
         description: 'Finanzas solo lectura',
+        instructions: 'Usar para consultar saldos y movimientos sin modificar datos.',
         tags: ['saldos', 'contabilidad']
       },
       tools: [
@@ -225,5 +238,12 @@ describe('searchHubTools', () => {
         statusReason: 'upstream login required'
       }
     ]);
+  });
+
+  it('matches keywords inside per-server instructions', () => {
+    const res = searchHubTools(servers, { query: 'modificar' });
+    expect(res.total).toBe(2);
+    expect(res.results.every(r => r.server === 'moneymatter-consulta')).toBe(true);
+    expect(res.results[0].matchedIn).toContain('server');
   });
 });

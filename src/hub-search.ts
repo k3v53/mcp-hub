@@ -189,8 +189,9 @@ export function searchHubTools(
     const serverDesc = serverDisplayDescription(server);
     const serverNameNorm = normalizeText(server.name);
     const serverDescNorm = normalizeText(serverDesc);
+    const serverInstructionsNorm = normalizeText(server.config.instructions ?? '');
     const serverTagsNorm = normalizeText((server.config.tags ?? []).join(' '));
-    const serverBlob = `${serverNameNorm} ${serverDescNorm} ${serverTagsNorm}`.trim();
+    const serverBlob = `${serverNameNorm} ${serverDescNorm} ${serverInstructionsNorm} ${serverTagsNorm}`.trim();
 
     if (server.tools.length === 0) {
       const serverMatchesAll = tokens.every(t => serverBlob.includes(t));
@@ -248,7 +249,12 @@ export function searchHubTools(
           tokenMatched = true;
         }
 
-        if (serverNameNorm.includes(token) || serverDescNorm.includes(token) || serverTagsNorm.includes(token)) {
+        if (
+          serverNameNorm.includes(token) ||
+          serverDescNorm.includes(token) ||
+          serverInstructionsNorm.includes(token) ||
+          serverTagsNorm.includes(token)
+        ) {
           score += 4;
           sources.add('server');
           tokenMatched = true;
