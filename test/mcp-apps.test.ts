@@ -193,9 +193,15 @@ describe('MCP Apps image viewer on /hub', () => {
     }
   });
 
-  it('builds self-contained HTML without external script/stylesheet URLs', () => {
+  it('builds self-contained HTML without external script/stylesheet URLs and includes size/content fallbacks', () => {
     const html = buildImageViewerHtml('https://mcp.kevin.net.ar');
     expect(html).not.toMatch(/<script[^>]+src=/i);
     expect(html).not.toMatch(/<link[^>]+rel=["']stylesheet["']/i);
+    expect(html).toContain('params: { width, height }');
+    expect(html).toContain('Array.isArray(msg.params.content)');
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    expect(scriptMatch).not.toBeNull();
+    // Verify the emitted inline script parses cleanly as valid JS.
+    expect(() => new Function(scriptMatch![1])).not.toThrow();
   });
 });

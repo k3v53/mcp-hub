@@ -263,11 +263,12 @@ export function buildImageViewerHtml(allowedOrigin: string): string {
   }
 
   function notifySize() {
-    const height = document.documentElement.scrollHeight;
+    const width = Math.ceil(document.documentElement.scrollWidth);
+    const height = Math.ceil(document.documentElement.scrollHeight);
     postRpc({
       jsonrpc: '2.0',
       method: 'ui/notifications/size-changed',
-      params: { height }
+      params: { width, height }
     });
   }
 
@@ -382,6 +383,16 @@ export function buildImageViewerHtml(allowedOrigin: string): string {
       }
       if (msg.params.structuredContent) {
         renderData(msg.params.structuredContent);
+        return;
+      }
+      if (Array.isArray(msg.params.content)) {
+        const txt = msg.params.content.map(c => (c && typeof c.text === 'string' ? c.text : '')).filter(Boolean).join('\\n');
+        const escapedOrigin = ALLOWED_ORIGIN.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
+        const urlMatch = new RegExp(escapedOrigin + '\\\\/artifacts\\\\/[a-f0-9-]{36}\\\\?[^\\\\s)"<>]+').exec(txt);
+        if (urlMatch) {
+          renderData({ url: urlMatch[0] });
+          return;
+        }
       }
     }
   });
@@ -437,24 +448,27 @@ export function registerImageViewerApp(hub: McpServer, artifacts: ArtifactStore)
       description: 'Sandboxed MCP Apps viewer for signed image artifacts issued by this hub.',
       mimeType: MCP_APP_MIME_TYPE
     },
-    async uri => ({
-      contents: [
-        {
-          uri: uri.href,
-          mimeType: MCP_APP_MIME_TYPE,
-          text: html,
-          _meta: {
-            ui: {
-              csp: {
-                resourceDomains: [allowedOrigin],
-                connectDomains: []
-              },
-              prefersBorder: true
+    async uri => {
+      console.log(`mcp-hub: served MCP App resource ${uri.href}`);
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: MCP_APP_MIME_TYPE,
+            text: html,
+            _meta: {
+              ui: {
+                csp: {
+                  resourceDomains: [allowedOrigin],
+                  connectDomains: []
+                },
+                prefersBorder: true
+              }
             }
           }
-        }
-      ]
-    })
+        ]
+      };
+    }
   );
 
   hub.registerTool(
@@ -480,6 +494,7 @@ export function registerImageViewerApp(hub: McpServer, artifacts: ArtifactStore)
       const checked = parseAndVerifyArtifactUrl(url, artifacts);
       if (!checked.ok) return toolError(checked.reason);
       const { artifact } = checked;
+      console.log(`mcp-hub: render_artifact invoked (${artifact.mimeType}, ${artifact.size} bytes)`);
       const cleanTitle = title?.trim() || undefined;
       const label = cleanTitle ?? artifact.filename;
       const fallbackText = `${label} (${artifact.mimeType}, ${formatBytes(artifact.size)}): ${artifact.url}`;
