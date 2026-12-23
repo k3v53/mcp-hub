@@ -129,7 +129,7 @@ function sanitizeFilename(name: string | undefined, id: string, ext: string): st
   return base || `${id}.${ext}`;
 }
 
-function formatBytes(bytes: number): string {
+export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
@@ -223,6 +223,27 @@ export class ArtifactStore {
     const sig = this.sign(id, expiresAt);
     const url = `${this.externalUrl}/artifacts/${id}?exp=${expiresAt}&sig=${sig}`;
     return { id, size, expiresAt, url, filename, mimeType };
+  }
+
+  /**
+   * Returns artifact metadata without reading file bytes from disk.
+   * Deletes expired entries lazily just like `get()`.
+   */
+  inspect(id: string): { id: string; mimeType: string; filename: string; size: number; expiresAt: number; inline: boolean } | undefined {
+    const entry = this.entries.get(id);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= this.now()) {
+      this.delete(id);
+      return undefined;
+    }
+    return {
+      id: entry.id,
+      mimeType: entry.mimeType,
+      filename: entry.filename,
+      size: entry.size,
+      expiresAt: entry.expiresAt,
+      inline: entry.inline
+    };
   }
 
   get(id: string): { mimeType: string; filename: string; inline: boolean; data: Buffer } | undefined {

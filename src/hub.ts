@@ -14,6 +14,7 @@ import { locksTool, locksWholeServer } from './unlock/policy.js';
 import { MAX_CHILD_DESCRIPTION_CHARS, MAX_CHILD_ERROR_CHARS, childText } from './child-text.js';
 import { searchHubTools, serverDisplayDescription, serverStatusReason, toolOneLineDescription } from './hub-search.js';
 import type { ArtifactStore } from './artifacts.js';
+import { registerImageViewerApp } from './mcp-apps.js';
 
 /**
  * A meta-tool answer, in both channels at once.
@@ -757,6 +758,10 @@ export function buildHubServer(
         });
       }
     );
+  }
+
+  if (artifacts) {
+    registerImageViewerApp(hub, artifacts);
   }
 
   return hub;
