@@ -289,6 +289,13 @@ export class ArtifactStore {
   }
 }
 
+/**
+ * Adds URL fallbacks for non-text content without replacing the MCP content
+ * blocks. In particular, native `image` blocks must remain in `content` with
+ * their original base64 data and MIME type: the downstream MCP host, not the
+ * hub, decides whether and how to render them inline. The artifact URL is an
+ * additional compatibility path for hosts that cannot render binary blocks.
+ */
 export function transformToolResult(result: CallToolResult, store: ArtifactStore | undefined): CallToolResult {
   if (!store || !Array.isArray(result.content) || result.content.length === 0) return result;
   const ttlMinutes = Math.max(1, Math.round(store.ttlMs / 60_000));

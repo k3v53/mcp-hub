@@ -18,6 +18,7 @@ import type { ManagedServer } from '../src/supervisor.js';
 const EVERYTHING = path.resolve('node_modules/@modelcontextprotocol/server-everything/dist/index.js');
 /** A child whose tools declare annotations, which server-everything's do not. */
 const ANNOTATED = path.resolve('test/fixtures/annotated-server.mjs');
+const CATALOGUE = path.resolve('e2e/fixtures/servers/catalog-2026.mjs');
 const PASSWORD = 'test-password';
 const REDIRECT_URI = 'http://localhost:33418/callback';
 
@@ -137,6 +138,7 @@ beforeAll(async () => {
           denyTools: ['get-env']
         },
         annotated: { command: process.execPath, args: [ANNOTATED] },
+        catalogue: { command: process.execPath, args: [CATALOGUE] },
         broken: { command: '/bin/false' },
         remote: {
           type: 'http',
@@ -752,6 +754,34 @@ describe('per-server proxy', () => {
     })) as CallToolResult;
     expect((result.content[0] as { text: string }).text).toBe('remote:via hub');
     await client.close();
+  });
+
+  it('preserves native image content through both proxy routes', async () => {
+    // Keep this media-heavy regression test outside the shared client's request
+    // budget so it cannot throttle unrelated tests later in the suite.
+    const imageTokens = await obtainToken(hub.app);
+    const direct = await mcpClient('/catalogue/mcp', imageTokens.access);
+    const directResult = (await direct.callTool({ name: 'mixed_content', arguments: {} })) as CallToolResult;
+    expect(directResult.content[0]).toMatchObject({ type: 'text', text: 'one pixel follows' });
+    expect(directResult.content[1]).toMatchObject({
+      type: 'image',
+      mimeType: 'image/png',
+      data: expect.stringMatching(/^iVBORw0KGgo/)
+    });
+    await direct.close();
+
+    const aggregate = await mcpClient('/hub', imageTokens.access);
+    const hubResult = (await aggregate.callTool({
+      name: 'call_tool',
+      arguments: { server: 'catalogue', tool: 'mixed_content', arguments: {} }
+    })) as CallToolResult;
+    expect(hubResult.content[0]).toMatchObject({ type: 'text', text: 'one pixel follows' });
+    expect(hubResult.content[1]).toMatchObject({
+      type: 'image',
+      mimeType: 'image/png',
+      data: expect.stringMatching(/^iVBORw0KGgo/)
+    });
+    await aggregate.close();
   });
 
   it('returns 404 for unknown servers', async () => {

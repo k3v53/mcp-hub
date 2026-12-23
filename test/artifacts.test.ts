@@ -88,6 +88,7 @@ describe('ArtifactStore and transformToolResult', () => {
       store
     );
     expect(result.content).toHaveLength(2);
+    expect(result.content[0]).toEqual({ type: 'image', data: png1.toString('base64'), mimeType: 'image/png' });
     const text = (result.content[1] as { type: 'text'; text: string }).text;
     const match = text.match(/https:\/\/mcp\.example\.test(\/artifacts\/[^\s]+)/);
     expect(match).not.toBeNull();

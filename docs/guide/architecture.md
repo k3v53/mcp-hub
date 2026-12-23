@@ -94,6 +94,21 @@ reload, the proxy layer, `/hub`, `/health` — treats them identically.
 **The proxy layer** builds a throwaway MCP `Server` per HTTP request that
 forwards requests verbatim to the supervisor's client.
 
+### Tool results with images or other binary content
+
+A forwarded `tools/call` result keeps its original MCP `content` blocks,
+including native `image` blocks (`data` plus `mimeType`). The optional artifact
+fallback is additive: it stores binary blocks and appends a signed URL as a
+compatibility path, but does not replace the original image block.
+
+That guarantee ends at the MCP response boundary. The hub can preserve and
+transmit the protocol content; it cannot force a downstream host or chat UI to
+render an image inline in the user's conversation. Inline presentation is a
+client/host responsibility. A UI that supports the image block can render it;
+otherwise the caller must surface the returned image through that host's own
+media/attachment mechanism. A signed artifact URL is a fallback, not proof that
+the image is embedded in the conversation.
+
 ## Request pipeline
 
 The order of the middleware is deliberate:
