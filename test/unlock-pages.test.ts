@@ -11,6 +11,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { mintApiToken } from '../src/auth/api-tokens.js';
 import { base32Encode } from '../src/auth/totp.js';
 import { createHub } from '../src/index.js';
+import { renderGrantList } from '../src/unlock/pages.js';
 import { totpCode } from './auth-flow.js';
 
 const EVERYTHING = path.resolve('node_modules/@modelcontextprotocol/server-everything/dist/index.js');
@@ -91,6 +92,19 @@ async function ask(args: Record<string, unknown> = { a: Math.random(), b: 1 }) {
 
 const unlock = (link: string, fields: Record<string, string>) => request(app()).post(link).type('form').send(fields);
 
+const extractCookie = (res: { headers: Record<string, unknown> }): string => {
+  const setCookie = res.headers['set-cookie'];
+  const list = Array.isArray(setCookie) ? setCookie : typeof setCookie === 'string' ? [setCookie] : [];
+  return list.map(entry => String(entry).split(';')[0]).join('; ');
+};
+
+async function signInDashboard() {
+  const res = await request(app()).post('/unlock').type('form').send({ password: PASSWORD, code: totpCode(SECRET) });
+  const cookie = extractCookie(res);
+  const csrf = /name="csrf" value="([^"]+)"/.exec(res.text)?.[1] ?? '';
+  return { res, cookie, csrf };
+}
+
 describe('the unlock page', () => {
   it('shows what asked, from the hub record, and no script', async () => {
     const { page, code } = await ask({ a: 2, b: '<b>3</b>' });
@@ -136,12 +150,14 @@ describe('the unlock page', () => {
     }
   });
 
-  it('unlocks for the chosen window, for the caller that asked, and the call runs', async () => {
+  it('unlocks for the chosen window, for the caller that asked, and issues the unified session cookie', async () => {
     const { link, csrf } = await ask({ a: 20, b: 22 });
     const res = await unlock(link, { csrf, action: 'unlock', duration: '15', password: PASSWORD, code: totpCode(SECRET) });
     expect(res.status).toBe(200);
     expect(res.text).toContain('&#34;box&#34; is unlocked for 15 minutes');
     expect(res.text).toContain('Lock now');
+    expect(res.text).toContain('Lock all');
+    expect(extractCookie(res)).toContain('mcp_hub_session=');
     const [grant] = hub.store.unlockGrants();
     expect(grant).toMatchObject({ server: 'box', clientId: caller.clientId, kind: 'window', expiresAt: clock + 15 * 60_000, by: 'page' });
     expect(text(await callSum({ a: 20, b: 22 }))).toContain('42');
@@ -176,42 +192,142 @@ describe('the unlocks overview', () => {
     expect(wrong.text).not.toMatch(/value="box"|>box</);
   });
 
-  it('lists open requests to decide on, unlocks ahead of a call, and locks again', async () => {
+  it('lists open requests to decide on, unlocks ahead of a call, locks individual grants, and reuses session on GET', async () => {
     const { code } = await ask({ a: 3, b: 4 });
     hub.store.saveApproval('approved-client', 'http://localhost:1/cb', 'Approved Client', []);
-    const signedIn = await request(app()).post('/unlock').type('form').send({ password: PASSWORD, code: totpCode(SECRET) });
+    const { res: signedIn, cookie, csrf } = await signInDashboard();
     expect(signedIn.status).toBe(200);
+    expect(cookie).toContain('mcp_hub_session=');
     expect(signedIn.text).toContain(code);
-    const ticket = /name="ticket" value="([^"]+)"/.exec(signedIn.text)![1];
     const requestId = hub.unlockRuntime.pending().find(open => open.code === code)!.id;
     expect(signedIn.text).toContain(`name="request" value="${requestId}"`);
 
-    const decided = await request(app()).post('/unlock/decide').type('form').send({ ticket, request: requestId, action: 'unlock', duration: '30' });
+    // Subsequent GET /unlock reuses the unified session cookie without re-entering factors.
+    const revisited = await request(app()).get('/unlock').set('Cookie', cookie);
+    expect(revisited.status).toBe(200);
+    expect(revisited.text).toContain(code);
+
+    const decided = await request(app()).post('/unlock/decide').set('Cookie', cookie).type('form').send({ csrf, request: requestId, action: 'unlock', duration: '30' });
     expect(decided.text).toContain('is unlocked for 30 minutes');
     expect(text(await callSum({ a: 3, b: 4 }))).toContain('7');
 
-    const ahead = await request(app()).post('/unlock/grant').type('form').send({ ticket, server: 'box', client: 'approved-client', duration: '60' });
+    const ahead = await request(app()).post('/unlock/grant').set('Cookie', cookie).type('form').send({ csrf, server: 'box', client: 'approved-client', duration: '60' });
     expect(ahead.text).toContain('for every authorization of that client');
     const wide = hub.store.unlockGrants().find(grant => grant.clientId === 'approved-client');
     expect(wide?.kind).toBe('window');
     expect(wide).not.toHaveProperty('grantId');
 
     for (const grant of hub.store.unlockGrants()) {
-      const locked = await request(app()).post('/unlock/lock').type('form').send({ ticket, grant: grant.id });
+      const locked = await request(app()).post('/unlock/lock').set('Cookie', cookie).type('form').send({ csrf, grant: grant.id });
       expect(locked.text).toContain('Locked again.');
     }
     expect(hub.store.unlockGrants()).toEqual([]);
     expect((await callSum({ a: 3, b: 4 })).isError).toBe(true);
   });
 
-  it('refuses dashboard actions without a live ticket', async () => {
-    for (const action of ['/unlock/decide', '/unlock/grant', '/unlock/lock']) {
-      const res = await request(app()).post(action).type('form').send({ ticket: 'forged' });
+  it('refuses dashboard actions without a valid unified session cookie and matching CSRF', async () => {
+    for (const action of ['/unlock/decide', '/unlock/grant', '/unlock/lock', '/unlock/lock-client']) {
+      const res = await request(app()).post(action).type('form').send({ csrf: 'forged' });
       expect(res.status).toBe(401);
     }
-    const signedIn = await request(app()).post('/unlock').type('form').send({ password: PASSWORD, code: totpCode(SECRET) });
-    const ticket = /name="ticket" value="([^"]+)"/.exec(signedIn.text)?.[1] ?? '';
-    vi.setSystemTime(clock + 5 * 60_000);
-    expect((await request(app()).post('/unlock/lock').type('form').send({ ticket, grant: 'x' })).status).toBe(401);
+    const { cookie, csrf } = await signInDashboard();
+    // Valid session with bad CSRF -> 403
+    expect((await request(app()).post('/unlock/lock').set('Cookie', cookie).type('form').send({ csrf: 'bad-csrf', grant: 'x' })).status).toBe(403);
+    // Valid session with good CSRF still works after 10 minutes (unified 30 min TTL)
+    vi.setSystemTime(clock + 10 * 60_000);
+    expect((await request(app()).post('/unlock/lock').set('Cookie', cookie).type('form').send({ csrf, grant: 'x' })).status).toBe(200);
+    // Expired session after 30 minutes -> 401
+    vi.setSystemTime(clock + 30 * 60_000 + 1_000);
+    expect((await request(app()).post('/unlock/lock').set('Cookie', cookie).type('form').send({ csrf, grant: 'x' })).status).toBe(401);
+  });
+
+  it('groups unlocks by client with operator alias, links to bulk-unlock, and locks an entire client', async () => {
+    hub.store.saveApproval('client-alpha', 'http://localhost:1/alpha', 'Original Alpha', []);
+    hub.store.saveApproval('client-beta', 'http://localhost:1/beta', 'Original Beta', []);
+    hub.store.setClientAlias('client-alpha', 'Laptop Kevin');
+
+    const now = Date.now();
+    hub.store.addUnlockGrant({ server: 'srv-1', clientId: 'client-alpha', kind: 'window', grantedAt: now, expiresAt: now + 30 * 60_000, by: 'page' });
+    hub.store.addUnlockGrant({ server: 'srv-2', clientId: 'client-alpha', kind: 'window', grantedAt: now, expiresAt: now + (29 * 1440 + 4 * 60) * 60_000, ttlMs: 30 * 1440 * 60_000, by: 'page' });
+    hub.store.addUnlockGrant({ server: 'srv-3', clientId: 'client-beta', kind: 'window', grantedAt: now, expiresAt: now + 60 * 60_000, by: 'page' });
+
+    const { res, cookie, csrf } = await signInDashboard();
+    expect(res.status).toBe(200);
+    expect(res.text).toContain('Laptop Kevin');
+    expect(res.text).toContain('Original Alpha');
+    expect(res.text).toContain('2 servers');
+    expect(res.text).toContain('29d 4h · rolling 30d');
+    expect(res.text).toContain('/manager/bulk-unlock?client=client-alpha');
+    expect(res.text).toContain('/manager/bulk-unlock?client=client-beta');
+
+    // Only one client-group block per client.
+    expect(res.text.match(/class="client-group"/g)?.length).toBe(2);
+
+    const lockedClient = await request(app()).post('/unlock/lock-client').set('Cookie', cookie).type('form').send({ csrf, client: 'client-alpha' });
+    expect(lockedClient.status).toBe(200);
+    expect(lockedClient.text).toContain('Locked 2 unlocks for &#34;Laptop Kevin&#34;.');
+    const remaining = hub.store.unlockGrants();
+    expect(remaining.length).toBe(1);
+    expect(remaining[0].clientId).toBe('client-beta');
+
+    hub.store.revokeUnlockGrants({});
+    hub.store.setClientAlias('client-alpha', undefined);
+  });
+
+  it('keeps 15+ unlocks across multiple clients grouped cleanly with zero client-name repetition per row', () => {
+    const now = Date.UTC(2026, 10, 3, 12, 0, 0);
+    const grants = [];
+    for (let i = 0; i < 6; i++) {
+      grants.push({
+        id: `a-${i}`,
+        server: `alpha-srv-${i}`,
+        clientId: 'client-alpha-long-identifier-12345',
+        kind: 'window' as const,
+        grantedAt: now,
+        expiresAt: now + (29 * 1440 + 4 * 60) * 60_000,
+        ttlMs: 30 * 1440 * 60_000,
+        by: 'page' as const
+      });
+      grants.push({
+        id: `b-${i}`,
+        server: `beta-srv-${i}`,
+        clientId: 'client-beta-long-identifier-67890',
+        kind: 'window' as const,
+        grantedAt: now,
+        expiresAt: now + 90 * 60_000,
+        by: 'page' as const
+      });
+      grants.push({
+        id: `c-${i}`,
+        server: `gamma-srv-${i}`,
+        clientId: 'client-gamma',
+        kind: 'window' as const,
+        grantedAt: now,
+        expiresAt: now + 45 * 60_000,
+        grantId: 'single-grant',
+        by: 'page' as const
+      });
+    }
+
+    const html = renderGrantList(
+      grants,
+      'csrf-tok',
+      id => (id.startsWith('client-alpha') ? 'Desktop Work' : id.startsWith('client-beta') ? 'Phone' : id),
+      {
+        originalNames: id => (id.startsWith('client-alpha') ? 'Claude Desktop' : undefined),
+        now
+      }
+    );
+
+    expect(html.match(/class="client-group"/g)?.length).toBe(3);
+    expect(html.match(/class="grant-row"/g)?.length).toBe(18);
+    // Display name appears once in the header, not repeated on each of the 6 rows.
+    expect(html.match(/Desktop Work/g)?.length).toBe(1);
+    expect(html).toContain('Claude Desktop');
+    expect(html).toContain('6 servers');
+    expect(html).toContain('29d 4h · rolling 30d');
+    expect(html).toContain('one authorization');
+    expect(html).toContain('every authorization');
+    expect(html).toContain('/manager/bulk-unlock?client=client-alpha-long-identifier-12345');
   });
 });

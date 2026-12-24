@@ -222,6 +222,7 @@ interface PersistedState {
   revokedBefore: Record<string, number>; // client_id -> epoch milliseconds
   apiTokens: Record<string, ApiTokenRecord>; // keyed by token id (jti)
   clientLifecycle: Record<string, ClientLifecycle>; // keyed by client_id
+  clientAliases: Record<string, string>; // keyed by client_id (operator display labels)
   upstreamCredentials: Record<string, UpstreamCredentials>; // keyed by server name
   upstreamLogins: Record<string, UpstreamLogin>; // keyed by the signed OAuth state
   /** oidc-provider artifacts: model name -> id -> record. One flat slot rather
@@ -555,6 +556,11 @@ export class AuthStore {
       revokedBefore: bare(state.revokedBefore),
       apiTokens: bare(state.apiTokens),
       clientLifecycle: bare(state.clientLifecycle),
+      clientAliases: bare(
+        Object.fromEntries(
+          Object.entries(bare(state.clientAliases)).filter((entry): entry is [string, string] => typeof entry[1] === 'string' && entry[1].trim().length > 0)
+        )
+      ),
       upstreamCredentials: bare(state.upstreamCredentials),
       upstreamLogins: bare(state.upstreamLogins),
       oidcArtifacts: bare(Object.fromEntries(Object.entries(bare(state.oidcArtifacts)).map(([model, records]) => [model, bare(records)]))),
@@ -699,6 +705,39 @@ export class AuthStore {
   }
 
   /**
+   * Adds multiple unlock grants in a single lock and single write to state.json.
+   * For window grants, replaces any existing live window grant with the same
+   * `(server, clientId, grantId)` tuple to avoid duplicate entries.
+   */
+  addUnlockGrantsBulk(grants: UnlockGrant[]): string[] {
+    if (grants.length === 0) return [];
+    return this.mutate(() => {
+      const now = Date.now();
+      const ids: string[] = [];
+      for (const grant of grants) {
+        if (grant.kind === 'window') {
+          for (const [existingId, existing] of Object.entries(this.state.unlockGrants)) {
+            if (
+              existing.kind === 'window' &&
+              existing.server === grant.server &&
+              existing.clientId === grant.clientId &&
+              existing.grantId === grant.grantId &&
+              existing.expiresAt > now &&
+              !this.revokedSince(existing)
+            ) {
+              delete this.state.unlockGrants[existingId];
+            }
+          }
+        }
+        const id = crypto.randomBytes(12).toString('base64url');
+        this.state.unlockGrants[id] = { ...grant };
+        ids.push(id);
+      }
+      return ids;
+    });
+  }
+
+  /**
    * Slides `expiresAt` forward to `now + ttlMs` for matching live rolling window grants.
    * Skips acquiring the write lock when no grant would advance by at least `minExtendMs`.
    */
@@ -747,6 +786,21 @@ export class AuthStore {
         if (filter.server !== undefined && grant.server !== filter.server) continue;
         if (filter.clientId !== undefined && grant.clientId !== filter.clientId) continue;
         if (filter.grantId !== undefined && grant.grantId !== undefined && grant.grantId !== filter.grantId) continue;
+        delete this.state.unlockGrants[id];
+        ended++;
+      }
+      return ended;
+    });
+  }
+
+  /** Ends every grant matching any `(server, clientId)` pair in a single atomic mutation. */
+  revokeUnlockGrantsBulk(pairs: Array<{ server: string; clientId: string }>): number {
+    if (pairs.length === 0) return 0;
+    const targets = new Set(pairs.map(pair => `${pair.server}\0${pair.clientId}`));
+    return this.mutate(() => {
+      let ended = 0;
+      for (const [id, grant] of Object.entries(this.state.unlockGrants)) {
+        if (!targets.has(`${grant.server}\0${grant.clientId}`)) continue;
         delete this.state.unlockGrants[id];
         ended++;
       }
@@ -957,15 +1011,103 @@ export class AuthStore {
    *  minutes, a revocation marker. */
   deleteClient(clientId: string): boolean {
     return this.mutate(() => {
-      if (!this.state.clients[clientId] && !this.state.approvals[clientId]) return false;
+      if (!this.state.clients[clientId] && !this.state.approvals[clientId] && !this.state.clientAliases[clientId]) return false;
       this.forgetClient(clientId);
       delete this.state.approvals[clientId];
+      delete this.state.clientAliases[clientId];
       for (const [hash, record] of Object.entries(this.state.refreshTokens)) {
         if (record.clientId === clientId) delete this.state.refreshTokens[hash];
       }
       this.state.revokedBefore[clientId] = Date.now();
       return true;
     });
+  }
+
+  // --- Client aliases & lifecycle inspection -------------------------------
+
+  /** Operator-assigned display label for a client (DCR, Static or CIMD). */
+  getClientAlias(clientId: string): string | undefined {
+    this.reloadIfChanged();
+    return this.state.clientAliases[clientId];
+  }
+
+  listClientAliases(): Record<string, string> {
+    this.reloadIfChanged();
+    return structuredClone(this.state.clientAliases);
+  }
+
+  /**
+   * Sets or clears an operator-assigned alias for `clientId`. Stored outside
+   * `state.clients` so RFC 7592 updates never overwrite it and CIMD clients
+   * (which have no registration record) can be labeled too.
+   */
+  setClientAlias(clientId: string, alias: string | undefined): void {
+    const trimmed = typeof alias === 'string' ? alias.trim() : '';
+    this.mutate(() => {
+      if (trimmed.length === 0) {
+        delete this.state.clientAliases[clientId];
+      } else {
+        this.state.clientAliases[clientId] = trimmed;
+      }
+    });
+  }
+
+  /**
+   * Display name priority:
+   * operator alias > client.client_name > approval.clientName > clientId.
+   */
+  resolveClientDisplayName(clientId: string): string {
+    this.reloadIfChanged();
+    const alias = this.state.clientAliases[clientId];
+    if (alias) return alias;
+    const clientName = this.state.clients[clientId]?.client_name;
+    if (clientName) return clientName;
+    const approvalName = this.state.approvals[clientId]?.clientName;
+    if (approvalName) return approvalName;
+    return clientId;
+  }
+
+  /** Snapshot of lifecycle metadata for all registered clients. */
+  listClientLifecycles(): Record<string, ClientLifecycle> {
+    this.reloadIfChanged();
+    return structuredClone(this.state.clientLifecycle);
+  }
+
+  /**
+   * Counts live (non-expired, non-consumed, non-revoked) refresh tokens,
+   * access tokens and OIDC grants for one client.
+   */
+  countActiveClientArtifacts(
+    clientId: string,
+    now = Math.floor(Date.now() / 1000)
+  ): { refreshTokens: number; grants: number; accessTokens: number } {
+    this.reloadIfChanged();
+    const cutoff = this.state.revokedBefore[clientId];
+    const isLive = (record: OidcArtifact): boolean => {
+      if (record.consumedAt !== undefined) return false;
+      if (record.expiresAt !== 0 && record.expiresAt < now) return false;
+      if (record.payload.clientId !== clientId) return false;
+      const issuedAt = record.payload.iat;
+      if (cutoff !== undefined && typeof issuedAt === 'number' && issuedAt * 1000 < cutoff) return false;
+      return true;
+    };
+
+    let refreshTokens = 0;
+    for (const record of Object.values(this.state.refreshTokens)) {
+      if (record.clientId === clientId && record.expiresAt >= now) refreshTokens++;
+    }
+    for (const record of Object.values(this.state.oidcArtifacts.RefreshToken ?? {})) {
+      if (isLive(record)) refreshTokens++;
+    }
+    let grants = 0;
+    for (const record of Object.values(this.state.oidcArtifacts.Grant ?? {})) {
+      if (isLive(record)) grants++;
+    }
+    let accessTokens = 0;
+    for (const record of Object.values(this.state.oidcArtifacts.AccessToken ?? {})) {
+      if (isLive(record)) accessTokens++;
+    }
+    return { refreshTokens, grants, accessTokens };
   }
 
   /** The same question as isOperatorManaged(), for a caller that already holds

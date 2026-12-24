@@ -36,6 +36,8 @@ export interface UpstreamState {
   /** Server the login belongs to; the query string never decides this. */
   n: string;
   exp: number; // epoch milliseconds
+  /** Origin of the login flow; when 'manager', callback redirects back to /manager/upstreams. */
+  from?: 'manager';
 }
 
 export interface UpstreamRoutesOptions {
@@ -103,28 +105,37 @@ export function createUpstreamRoutes(options: UpstreamRoutesOptions): Router {
       page(res, 401, 'Not signed in', 'Sign in to this hub in the same browser, then run the login again.');
       return;
     }
+    const fromManager = decoded.from === 'manager';
+    const fail = (status: number, title: string, body: string, errCode: string, serverName = decoded.n): void => {
+      if (fromManager) {
+        res.redirect(303, `/manager/upstreams?err=${encodeURIComponent(errCode)}&server=${encodeURIComponent(serverName)}`);
+        return;
+      }
+      page(res, status, title, body);
+    };
     // Single use, and taken before the exchange so a refreshed browser tab
     // cannot redeem the same code twice.
     const login = store.takeUpstreamLogin(state);
     if (!login || login.serverName !== decoded.n) {
-      page(res, 400, 'Login expired', 'This authorization was already used or has expired. Start it again.');
+      fail(400, 'Login expired', 'This authorization was already used or has expired. Start it again.', 'login_expired');
       return;
     }
     if (typeof query.error === 'string') {
       console.warn(`mcp-hub: upstream login for ${logSafe(login.serverName)} was declined: ${logSafe(query.error)}`);
       // An OAuth error code is a short token; anything else is a page written
       // by whoever answered as the upstream, and it does not get to write ours.
-      page(res, 400, 'Authorization declined', `The upstream reported "${logSafe(query.error, 80)}". Nothing was changed.`);
+      const code = logSafe(query.error, 80);
+      fail(400, 'Authorization declined', `The upstream reported "${code}". Nothing was changed.`, code, login.serverName);
       return;
     }
     const code = typeof query.code === 'string' ? query.code : '';
     if (!code) {
-      page(res, 400, 'No authorization code', 'The upstream did not send a code. Start the login again.');
+      fail(400, 'No authorization code', 'The upstream did not send a code. Start the login again.', 'no_code', login.serverName);
       return;
     }
     const auth = registry.get(login.serverName);
     if (!auth) {
-      page(res, 400, 'Unknown server', `"${login.serverName}" no longer has an OAuth configuration.`);
+      fail(400, 'Unknown server', `"${login.serverName}" no longer has an OAuth configuration.`, 'unknown_server', login.serverName);
       return;
     }
     try {
@@ -133,12 +144,16 @@ export function createUpstreamRoutes(options: UpstreamRoutesOptions): Router {
       // Never the response body — an OAuth error can carry a token or an
       // assertion. The reason goes to the log, the page says only that it failed.
       console.error(`mcp-hub: upstream login for ${logSafe(login.serverName)} failed: ${logSafe((error as Error).message)}`);
-      page(res, 400, 'Login failed', 'The upstream refused the exchange. The hub log has the reason.');
+      fail(400, 'Login failed', 'The upstream refused the exchange. The hub log has the reason.', 'exchange_failed', login.serverName);
       return;
     }
     console.log(`mcp-hub: upstream login for ${logSafe(login.serverName)} succeeded`);
     // Bring the server back without waiting for it.
     supervisor.get(login.serverName)?.reauthorize();
+    if (fromManager) {
+      res.redirect(303, `/manager/upstreams?ok=${encodeURIComponent(login.serverName)}`);
+      return;
+    }
     page(res, 200, 'Upstream authorized', `${login.serverName} is authorized. You can close this window.`);
   }
 

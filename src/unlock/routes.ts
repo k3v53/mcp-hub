@@ -4,6 +4,7 @@ import type { Request, Response } from 'express';
 import type { OperatorFactors } from '../auth/factors.js';
 import { authSecurityHeaders } from '../auth/headers.js';
 import { earlyRateLimit } from '../auth/rate-limit.js';
+import { createSessionCookie, csrfToken, readSessionCookie, SESSION_TTL_MS, sessionCookieName, verifyCsrfToken } from '../auth/session.js';
 import { sign, signatureMatches } from '../auth/signed-token.js';
 import type { AuthStore } from '../auth/store.js';
 import { logSafe } from '../auth/text.js';
@@ -25,6 +26,10 @@ export interface UnlockRoutesOptions {
   lockedServers: () => string[];
   /** Told after a grant was made or ended. */
   poke?: () => void;
+  /** External hub URL, used to decide whether the session cookie uses `__Host-`. */
+  externalUrl?: string;
+  /** Must match `src/manager/routes.ts`, `src/upstream/routes.ts`, and `src/auth/oidc/interactions.ts`. */
+  sessionScope?: string;
 }
 
 const asyncHandler =
@@ -62,10 +67,29 @@ export function createUnlockRoutes(options: UnlockRoutesOptions): Router {
   router.use(earlyRateLimit(15 * 60_000, 100, 500));
   const form = express.urlencoded({ extended: false, limit: '4kb' });
   const askForCode = { askForCode: factors.requiresCode };
+  const sessionScope = options.sessionScope ?? (factors.requiresCode ? 'totp' : '');
+  const configuredSecure = options.externalUrl ? new URL(options.externalUrl).protocol === 'https:' : undefined;
+  const isSecure = (req: Request): boolean => {
+    if (configuredSecure !== undefined) return configuredSecure;
+    const forwarded = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim();
+    return req.secure || forwarded === 'https';
+  };
+  const readSession = (req: Request): string | undefined => readSessionCookie(req.headers.cookie, secret, isSecure(req), sessionScope);
+  const issueSession = (req: Request, res: Response): string => {
+    const secure = isSecure(req);
+    const session = createSessionCookie(secret, sessionScope);
+    res.cookie(sessionCookieName(secure), session, {
+      httpOnly: true,
+      secure,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: SESSION_TTL_MS
+    });
+    return session;
+  };
   const csrfFor = (id: string) => sign(`unlock-request:${id}`, secret);
-  const names = (clientId: string) => store.getApproval(clientId)?.clientName;
-
-
+  const names = (clientId: string) => store.resolveClientDisplayName(clientId);
+  const originalNames = (clientId: string) => store.getClient(clientId)?.client_name ?? store.getApproval(clientId)?.clientName;
 
   const grantFor = (request: UnlockRequest, duration: UnlockDuration, policy: UnlockPolicy, now: number): string => {
     const base = { server: request.server, clientId: request.clientId, grantedAt: now, by: 'page' as const, ...(request.grantId !== undefined ? { grantId: request.grantId } : {}) };
@@ -75,7 +99,6 @@ export function createUnlockRoutes(options: UnlockRoutesOptions): Router {
     const ttlMs = duration * 60_000;
     return store.addUnlockGrant({ ...base, kind: 'window', expiresAt: now + ttlMs, ...(policy.rolling ? { ttlMs } : {}) });
   };
-
 
   /** Sends the right answer for a verdict that was not ok; true when it answered. */
   const refused = (res: Response, verdict: ReturnType<OperatorFactors['verify']>, render: (error: string) => string): boolean => {
@@ -94,7 +117,6 @@ export function createUnlockRoutes(options: UnlockRoutesOptions): Router {
     res.status(status).type('html').send(render(message));
     return true;
   };
-
 
   router.get(
     '/r/:id',
@@ -153,20 +175,22 @@ export function createUnlockRoutes(options: UnlockRoutesOptions): Router {
       grantFor(request, duration, policy, now);
       options.poke?.();
       console.log(`mcp-hub: [${request.server}] unlocked ${duration === 'once' ? 'for one call' : `for ${duration} minutes${policy.rolling ? ' (rolling)' : ''}`}, code ${request.code}`);
-      const ticket = runtime.issueTicket();
+      const session = issueSession(req, res);
+      const csrf = csrfToken(session, secret);
       res
         .type('html')
         .send(
           renderOutcome(
             'Unlocked',
             `"${request.server}" is unlocked ${describeGrant(duration, now, policy.rolling)}. Go back to your chat and ask the model to try again.`,
-            renderGrantList(store.unlockGrants(), ticket, names)
+            renderGrantList(store.unlockGrants(), csrf, names, { originalNames, now })
           )
         );
     })
   );
 
-  const dashboard = (res: Response, ticket: string, notice?: string) => {
+  const dashboard = (res: Response, csrf: string, notice?: string) => {
+    const now = Date.now();
     const pending = runtime.pending().flatMap(request => {
       const policy = options.policyFor(request.server);
       return policy ? [{ request, ...choicesFor(request, policy) }] : [];
@@ -175,11 +199,19 @@ export function createUnlockRoutes(options: UnlockRoutesOptions): Router {
       const policy = options.policyFor(server);
       return policy ? [{ server, choices: durationChoices(policy, false) }] : [];
     });
-    const clients = Object.entries(store.listApprovals()).map(([clientId, approval]) => ({ clientId, ...(approval.clientName ? { name: approval.clientName } : {}) }));
-    res.type('html').send(renderDashboard({ ticket, pending, grants: store.unlockGrants(), names, lockable, clients, ...(notice ? { notice } : {}) }));
+    const clients = Object.entries(store.listApprovals()).map(([clientId]) => ({
+      clientId,
+      name: store.resolveClientDisplayName(clientId)
+    }));
+    res.type('html').send(renderDashboard({ csrf, pending, grants: store.unlockGrants(), names, originalNames, lockable, clients, now, ...(notice ? { notice } : {}) }));
   };
 
-  router.get('/', (_req, res) => {
+  router.get('/', (req, res) => {
+    const session = readSession(req);
+    if (session) {
+      dashboard(res, csrfToken(session, secret));
+      return;
+    }
     res.status(factors.enabled ? 200 : 503).type('html').send(renderSignIn(askForCode, factors.enabled ? undefined : 'Unlocking is disabled: this hub has no usable operator sign-in.'));
   });
 
@@ -190,76 +222,98 @@ export function createUnlockRoutes(options: UnlockRoutesOptions): Router {
       const body = req.body as Record<string, unknown>;
       const verdict = factors.verify(req.ip ?? 'unknown', { password: body.password, code: body.code });
       if (refused(res, verdict, error => renderSignIn(askForCode, error))) return;
-      dashboard(res, runtime.issueTicket());
+      const session = issueSession(req, res);
+      dashboard(res, csrfToken(session, secret));
     })
   );
 
-  /** Every dashboard action needs the ticket the sign-in issued. */
-  const withTicket =
-    (handler: (req: Request, res: Response, ticket: string) => void): express.RequestHandler =>
+  /** Every dashboard action needs a valid unified session cookie and session-bound CSRF token. */
+  const withSession =
+    (handler: (req: Request, res: Response, csrf: string) => void): express.RequestHandler =>
     (req, res) => {
-      const ticket = (req.body as Record<string, unknown>).ticket;
-      if (!runtime.ticketValid(ticket)) {
-        res.status(401).type('html').send(renderSignIn(askForCode, 'Signed out after five minutes. Sign in again.'));
+      const session = readSession(req);
+      if (!session) {
+        res.status(401).type('html').send(renderSignIn(askForCode, 'Signed out. Sign in again.'));
         return;
       }
-      handler(req, res, ticket as string);
+      const token = (req.body as Record<string, unknown> | undefined)?.csrf;
+      if (!verifyCsrfToken(session, token, secret)) {
+        res.status(403).type('html').send(renderOutcome('Form expired', 'This form is no longer valid. Reload /unlock and try again.'));
+        return;
+      }
+      handler(req, res, csrfToken(session, secret));
     };
 
   router.post(
     '/decide',
     form,
-    withTicket((req, res, ticket) => {
+    withSession((req, res, csrf) => {
       const body = req.body as Record<string, unknown>;
       const request = runtime.get(String(body.request ?? ''));
       const policy = request && options.policyFor(request.server);
-      if (!request || !policy || request.status !== 'pending') return dashboard(res, ticket, 'That request is gone or was already decided.');
+      if (!request || !policy || request.status !== 'pending') return dashboard(res, csrf, 'That request is gone or was already decided.');
       if (body.action === 'deny') {
         runtime.decide(request.id, 'denied');
         console.log(`mcp-hub: [${request.server}] unlock request denied, code ${request.code}`);
-        return dashboard(res, ticket, `Denied the request for "${request.server}".`);
+        return dashboard(res, csrf, `Denied the request for "${request.server}".`);
       }
       const duration = parseDuration(body.duration, choicesFor(request, policy).choices);
-      if (duration === undefined || !runtime.decide(request.id, 'approved')) return dashboard(res, ticket, 'Choose how long to unlock for.');
+      if (duration === undefined || !runtime.decide(request.id, 'approved')) return dashboard(res, csrf, 'Choose how long to unlock for.');
       const now = Date.now();
       grantFor(request, duration, policy, now);
       options.poke?.();
       console.log(`mcp-hub: [${request.server}] unlocked ${duration === 'once' ? 'for one call' : `for ${duration} minutes${policy.rolling ? ' (rolling)' : ''}`}, code ${request.code}`);
-      dashboard(res, ticket, `"${request.server}" is unlocked ${describeGrant(duration, now, policy.rolling)}.`);
+      dashboard(res, csrf, `"${request.server}" is unlocked ${describeGrant(duration, now, policy.rolling)}.`);
     })
   );
 
   router.post(
     '/grant',
     form,
-    withTicket((req, res, ticket) => {
+    withSession((req, res, csrf) => {
       const body = req.body as Record<string, unknown>;
       const server = String(body.server ?? '');
       const clientId = String(body.client ?? '');
       const policy = options.policyFor(server);
-      if (!policy || !store.getApproval(clientId)) return dashboard(res, ticket, 'Choose a locked server and an approved client.');
+      if (!policy || !store.getApproval(clientId)) return dashboard(res, csrf, 'Choose a locked server and an approved client.');
       const duration = parseDuration(body.duration, durationChoices(policy, false));
-      if (duration === undefined || duration === 'once') return dashboard(res, ticket, `Choose a duration ${server} allows.`);
+      if (duration === undefined || duration === 'once') return dashboard(res, csrf, `Choose a duration ${server} allows.`);
       const now = Date.now();
       const ttlMs = duration * 60_000;
       store.addUnlockGrant({ server, clientId, kind: 'window', grantedAt: now, expiresAt: now + ttlMs, ...(policy.rolling ? { ttlMs } : {}), by: 'page' });
       options.poke?.();
       console.log(`mcp-hub: [${server}] unlocked ahead of a call for ${duration} minutes${policy.rolling ? ' (rolling)' : ''}, for client ${logSafe(JSON.stringify(clientId))} and all its authorizations`);
-      dashboard(res, ticket, `"${server}" is unlocked for every authorization of that client ${describeGrant(duration, now, policy.rolling)}.`);
+      dashboard(res, csrf, `"${server}" is unlocked for every authorization of that client ${describeGrant(duration, now, policy.rolling)}.`);
     })
   );
 
   router.post(
     '/lock',
     form,
-    withTicket((req, res, ticket) => {
+    withSession((req, res, csrf) => {
       const id = String((req.body as Record<string, unknown>).grant ?? '');
       const ended = id ? store.revokeUnlockGrants({ id }) : 0;
       if (ended > 0) {
         options.poke?.();
         console.log('mcp-hub: an unlock was ended early from the unlock page');
       }
-      dashboard(res, ticket, ended > 0 ? 'Locked again.' : 'That unlock had already ended.');
+      dashboard(res, csrf, ended > 0 ? 'Locked again.' : 'That unlock had already ended.');
+    })
+  );
+
+  router.post(
+    '/lock-client',
+    form,
+    withSession((req, res, csrf) => {
+      const clientId = String((req.body as Record<string, unknown>).client ?? '').trim();
+      if (!clientId) return dashboard(res, csrf, 'Choose a client to lock.');
+      const ended = store.revokeUnlockGrants({ clientId });
+      if (ended > 0) {
+        options.poke?.();
+        console.log(`mcp-hub: ${ended} unlock(s) ended early for client ${logSafe(JSON.stringify(clientId))} from the unlock page`);
+      }
+      const label = store.resolveClientDisplayName(clientId);
+      dashboard(res, csrf, ended > 0 ? `Locked ${ended} ${ended === 1 ? 'unlock' : 'unlocks'} for "${label}".` : `No active unlocks for "${label}".`);
     })
   );
 
