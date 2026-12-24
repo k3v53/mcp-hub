@@ -82,6 +82,8 @@ describe('rolling unlock unit checks', () => {
   });
 });
 
+const text = (result: CallToolResult) => result.content.map(part => ('text' in part ? part.text : '')).join('\n');
+
 describe('rolling 30-day unlock end-to-end', () => {
   type Hub = Awaited<ReturnType<typeof createHub>>;
   let dir: string;
@@ -92,7 +94,6 @@ describe('rolling 30-day unlock end-to-end', () => {
   let clock = Date.UTC(2026, 11, 16, 12, 0, 0);
 
   const app = () => hub.app as Parameters<typeof request>[0];
-  const text = (result: CallToolResult) => result.content.map(part => ('text' in part ? part.text : '')).join('\n');
 
   beforeAll(async () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-hub-rolling-e2e-'));
@@ -161,7 +162,7 @@ describe('rolling 30-day unlock end-to-end', () => {
     const post = await request(app()).post(link!).type('form').send({ csrf, action: 'unlock', duration: '43200', password: PASSWORD });
     expect(post.status).toBe(200);
     expect(post.text).toContain('30 days of inactivity (rolling)');
-    expect(post.text).toContain('(rolling 30 days)');
+    expect(post.text).toContain('30d · rolling 30d');
 
     const initialExpiry = clock + 30 * DAY_MS;
     expect(hub.store.unlockGrants(clock)[0]).toMatchObject({ expiresAt: initialExpiry, ttlMs: 30 * DAY_MS });

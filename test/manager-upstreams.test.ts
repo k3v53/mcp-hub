@@ -10,7 +10,7 @@ import { OperatorFactors } from '../src/auth/factors.js';
 import { readSignedPayload, signPayload } from '../src/auth/signed-token.js';
 import { SESSION_COOKIE } from '../src/auth/session.js';
 import { AuthStore } from '../src/auth/store.js';
-import type { ConfigWatcher, HubConfig, RemoteServerConfig } from '../src/config.js';
+import type { ConfigWatcher, HubConfig, RemoteServerConfig, ServerConfig } from '../src/config.js';
 import { createManagerRoutes } from '../src/manager/routes.js';
 import type { ManagedServer, Supervisor, UpstreamAuthRegistry } from '../src/supervisor.js';
 import { UpstreamAuth } from '../src/upstream/auth.js';
@@ -27,11 +27,11 @@ function remoteOAuth(url: string, scopes = ['read']): RemoteServerConfig {
     url,
     transport: 'http',
     headers: {},
+    hub: false,
     oauth: {
       mode: 'static',
       grant: 'authorization_code',
       clientId: 'hub-client',
-      clientAuth: 'none',
       scopes
     }
   };
@@ -78,12 +78,12 @@ describe('/manager/upstreams and /upstream/callback (T2)', () => {
     store = new AuthStore(path.join(dir, 'data'));
     store.rememberExternalUrl(ORIGIN);
 
-    config = new Map([
+    config = new Map<string, ServerConfig>([
       ['alpha', remoteOAuth('https://alpha.example/mcp')],
       ['beta', remoteOAuth('https://beta.example/mcp')],
       ['gamma', remoteOAuth('https://gamma.example/mcp')],
       ['delta', remoteOAuth('https://delta.example/mcp')],
-      ['local', { kind: 'stdio', command: 'node', args: [], env: {} }]
+      ['local', { kind: 'stdio', command: 'node', args: [], env: {}, hub: false }]
     ]);
 
     const watcher = { current: config } as unknown as ConfigWatcher;
@@ -112,7 +112,7 @@ describe('/manager/upstreams and /upstream/callback (T2)', () => {
       get: (name: string) => authMap.get(name)
     } as unknown as UpstreamAuthRegistry;
 
-    const factors = new OperatorFactors({ password: PASSWORD, twoFactor: 'off' });
+    const factors = new OperatorFactors({ password: PASSWORD, twoFactor: 'off' }, store);
 
     app = express();
     app.use('/manager', createManagerRoutes({ store, factors, supervisor, watcher, externalUrl: ORIGIN, upstreamAuth, sessionScope: '' }));
@@ -251,7 +251,7 @@ describe('/manager/upstreams and /upstream/callback (T2)', () => {
     (alphaManaged.reauthorize as ReturnType<typeof vi.fn>).mockClear();
 
     // Manager-initiated success
-    const mgrState = signPayload<UpstreamState>({ n: 'alpha', exp: Date.now() + 60_000, from: 'manager' }, store.cookieSecret);
+    const mgrState = signPayload({ n: 'alpha', exp: Date.now() + 60_000, from: 'manager' }, store.cookieSecret);
     store.saveUpstreamLogin(mgrState, {
       serverName: 'alpha',
       codeVerifier: 'v1',
@@ -270,7 +270,7 @@ describe('/manager/upstreams and /upstream/callback (T2)', () => {
     expect(bannerPage.text).toContain('alpha autorizado correctamente.');
 
     // Manager-initiated upstream error
-    const errState = signPayload<UpstreamState>({ n: 'alpha', exp: Date.now() + 60_000, from: 'manager' }, store.cookieSecret);
+    const errState = signPayload({ n: 'alpha', exp: Date.now() + 60_000, from: 'manager' }, store.cookieSecret);
     store.saveUpstreamLogin(errState, {
       serverName: 'alpha',
       codeVerifier: 'v2',
@@ -283,7 +283,7 @@ describe('/manager/upstreams and /upstream/callback (T2)', () => {
 
     // Manager-initiated exchange failure does not leak raw message
     finishSpy.mockRejectedValueOnce(new Error('secret-upstream-token-leak'));
-    const failState = signPayload<UpstreamState>({ n: 'alpha', exp: Date.now() + 60_000, from: 'manager' }, store.cookieSecret);
+    const failState = signPayload({ n: 'alpha', exp: Date.now() + 60_000, from: 'manager' }, store.cookieSecret);
     store.saveUpstreamLogin(failState, {
       serverName: 'alpha',
       codeVerifier: 'v3',
@@ -297,7 +297,7 @@ describe('/manager/upstreams and /upstream/callback (T2)', () => {
     expect(failPage.text).not.toContain('secret-upstream-token-leak');
 
     // CLI-initiated flow keeps returning 200 HTML
-    const cliState = signPayload<UpstreamState>({ n: 'alpha', exp: Date.now() + 60_000 }, store.cookieSecret);
+    const cliState = signPayload({ n: 'alpha', exp: Date.now() + 60_000 }, store.cookieSecret);
     store.saveUpstreamLogin(cliState, {
       serverName: 'alpha',
       codeVerifier: 'v4',
