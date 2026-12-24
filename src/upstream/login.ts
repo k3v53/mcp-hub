@@ -41,7 +41,8 @@ export function authFor(store: AuthStore, externalUrl: string, name: string, ser
  */
 export async function startUpstreamLogin(
   store: AuthStore,
-  auth: UpstreamAuth
+  auth: UpstreamAuth,
+  options?: { from?: 'manager' }
 ): Promise<{ authorizationUrl: string; expiresAt: number }> {
   if (auth.identity.oauth.grant !== 'authorization_code') {
     throw new UpstreamCommandError(
@@ -49,7 +50,11 @@ export async function startUpstreamLogin(
     );
   }
   const expiresAt = Date.now() + LOGIN_TTL_MS;
-  const payload: UpstreamState = { n: auth.identity.serverName, exp: expiresAt };
+  const payload: UpstreamState = {
+    n: auth.identity.serverName,
+    exp: expiresAt,
+    ...(options?.from ? { from: options.from } : {})
+  };
   const state = signPayload(payload, store.cookieSecret);
   const { authorizationUrl, login } = await auth.startLogin(state);
   store.saveUpstreamLogin(state, { ...login, expiresAt: Math.floor(expiresAt / 1000) });

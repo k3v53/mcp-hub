@@ -13,6 +13,7 @@ import type { Supervisor, UpstreamAuthRegistry } from '../supervisor.js';
 import type { UnlockGate } from '../unlock/gate.js';
 import { renderBadge, renderManagerLoginPage, renderManagerMessagePage, renderManagerPage } from './layout.js';
 import type { ManagerTab } from './layout.js';
+import { createManagerServerLifecycleRoutes, createManagerUpstreamsRoutes } from './upstreams.js';
 
 export interface ManagerRoutesOptions {
   store: AuthStore;
@@ -252,11 +253,9 @@ export function createManagerRoutes(options: ManagerRoutesOptions): Router {
   });
 
   // Mount points ready for T2, T3 and T4 sub-routers.
-  router.use(
-    '/upstreams',
-    options.upstreamsRouter ??
-      buildPlaceholderRouter('upstreams', 'Servidores & Upstreams', 'Estado en vivo, Wake/Sleep y flujo OAuth upstream 1-click.', 'T2 (Ola 2)')
-  );
+  const upstreamsDeps = { store, supervisor, watcher, externalUrl, upstreamAuth: options.upstreamAuth };
+  router.use('/upstreams', options.upstreamsRouter ?? createManagerUpstreamsRoutes(upstreamsDeps));
+  router.use('/servers', createManagerServerLifecycleRoutes(upstreamsDeps));
   router.use(
     '/clients',
     options.clientsRouter ??
