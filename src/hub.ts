@@ -74,6 +74,21 @@ const serverStatus = z
  */
 const foreignDocument = z.looseObject({}).meta({ additionalProperties: true });
 
+const DEFAULT_LIST_SERVER_STATUSES: ServerState[] = ['up', 'starting', 'sleeping'];
+
+const omittedServersOutput = z
+  .object({
+    starting: z.number().int().optional(),
+    up: z.number().int().optional(),
+    down: z.number().int().optional(),
+    stopped: z.number().int().optional(),
+    sleeping: z.number().int().optional(),
+    unauthorized: z.number().int().optional(),
+    locked: z.number().int().optional(),
+    hidden: z.number().int().optional()
+  })
+  .describe('Counts of servers excluded by active filters; absent when nothing was omitted.');
+
 const listServersOutput = z.object({
   instructions: z
     .string()
@@ -95,7 +110,8 @@ const listServersOutput = z.object({
       lockedToolCount: z.number().int().optional().describe('Number of locked tool patterns when only part of the server is locked.'),
       unlockedUntil: z.string().optional().describe('When your unlock ends, if you hold one (ISO 8601).')
     })
-  )
+  ),
+  omitted: omittedServersOutput.optional()
 });
 
 const unlockStatusOutput = z.object({
@@ -351,27 +367,66 @@ export function buildHubServer(
         'List all MCP servers available through this hub, with their status. Call this first to see what is available. ' +
           'Servers marked "hidden" serve their tools only via their own endpoint, but wake_server/sleep_server still manage them.'
       ),
-      inputSchema: z.object({}),
+      inputSchema: z.object({
+        status: z
+          .array(serverStatus)
+          .optional()
+          .describe('Filter by lifecycle state (defaults to ["up", "starting", "sleeping"]).'),
+        includeLocked: z
+          .boolean()
+          .optional()
+          .describe('Include whole-locked servers (default false). Partially locked servers remain visible.'),
+        includeHidden: z
+          .boolean()
+          .optional()
+          .describe('Include hidden servers served only via their own endpoint (default false).')
+      }),
       outputSchema: listServersOutput,
       annotations: READS
     },
-    async (_args, ctx) =>
-      structured({
+    async ({ status, includeLocked = false, includeHidden = false }, ctx) => {
+      const allowedStatuses = new Set<ServerState>(status ?? DEFAULT_LIST_SERVER_STATUSES);
+      const servers = [];
+      const omitted: Partial<Record<ServerState | 'locked' | 'hidden', number>> = {};
+
+      for (const s of supervisor.servers.values()) {
+        const isHidden = !s.config.hub;
+        const isWholeLocked = shutFor(s, ctx);
+        const statusAllowed = allowedStatuses.has(s.state);
+
+        if (isHidden && !includeHidden) {
+          omitted.hidden = (omitted.hidden ?? 0) + 1;
+          continue;
+        }
+        if (isWholeLocked && !includeLocked) {
+          omitted.locked = (omitted.locked ?? 0) + 1;
+          continue;
+        }
+        if (!statusAllowed) {
+          omitted[s.state] = (omitted[s.state] ?? 0) + 1;
+          continue;
+        }
+
+        const reasonText = serverStatusReason(s);
+        servers.push({
+          name: s.name,
+          description: serverDisplayDescription(s),
+          ...(s.config.instructions ? { instructions: s.config.instructions } : {}),
+          status: s.state,
+          ...(reasonText ? { statusReason: reasonText } : {}),
+          toolCount: s.tools.length,
+          ...(isHidden ? { hidden: true as const } : {}),
+          ...lockStatus(s, ctx)
+        });
+      }
+
+      const hasOmitted = Object.keys(omitted).length > 0;
+      return structured({
         ...(instructions ? { instructions } : {}),
-        servers: [...supervisor.servers.values()].map(s => {
-          const reasonText = serverStatusReason(s);
-          return {
-            name: s.name,
-            description: serverDisplayDescription(s),
-            ...(s.config.instructions ? { instructions: s.config.instructions } : {}),
-            status: s.state,
-            ...(reasonText ? { statusReason: reasonText } : {}),
-            toolCount: s.tools.length,
-            ...(s.config.hub ? {} : { hidden: true as const }),
-            ...lockStatus(s, ctx)
-          };
-        })
-      })
+        servers,
+        ...(hasOmitted ? { omitted } : {})
+      });
+    }
   );
 
   hub.registerTool(
