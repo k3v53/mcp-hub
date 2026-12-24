@@ -705,6 +705,39 @@ export class AuthStore {
   }
 
   /**
+   * Adds multiple unlock grants in a single lock and single write to state.json.
+   * For window grants, replaces any existing live window grant with the same
+   * `(server, clientId, grantId)` tuple to avoid duplicate entries.
+   */
+  addUnlockGrantsBulk(grants: UnlockGrant[]): string[] {
+    if (grants.length === 0) return [];
+    return this.mutate(() => {
+      const now = Date.now();
+      const ids: string[] = [];
+      for (const grant of grants) {
+        if (grant.kind === 'window') {
+          for (const [existingId, existing] of Object.entries(this.state.unlockGrants)) {
+            if (
+              existing.kind === 'window' &&
+              existing.server === grant.server &&
+              existing.clientId === grant.clientId &&
+              existing.grantId === grant.grantId &&
+              existing.expiresAt > now &&
+              !this.revokedSince(existing)
+            ) {
+              delete this.state.unlockGrants[existingId];
+            }
+          }
+        }
+        const id = crypto.randomBytes(12).toString('base64url');
+        this.state.unlockGrants[id] = { ...grant };
+        ids.push(id);
+      }
+      return ids;
+    });
+  }
+
+  /**
    * Slides `expiresAt` forward to `now + ttlMs` for matching live rolling window grants.
    * Skips acquiring the write lock when no grant would advance by at least `minExtendMs`.
    */
@@ -753,6 +786,21 @@ export class AuthStore {
         if (filter.server !== undefined && grant.server !== filter.server) continue;
         if (filter.clientId !== undefined && grant.clientId !== filter.clientId) continue;
         if (filter.grantId !== undefined && grant.grantId !== undefined && grant.grantId !== filter.grantId) continue;
+        delete this.state.unlockGrants[id];
+        ended++;
+      }
+      return ended;
+    });
+  }
+
+  /** Ends every grant matching any `(server, clientId)` pair in a single atomic mutation. */
+  revokeUnlockGrantsBulk(pairs: Array<{ server: string; clientId: string }>): number {
+    if (pairs.length === 0) return 0;
+    const targets = new Set(pairs.map(pair => `${pair.server}\0${pair.clientId}`));
+    return this.mutate(() => {
+      let ended = 0;
+      for (const [id, grant] of Object.entries(this.state.unlockGrants)) {
+        if (!targets.has(`${grant.server}\0${grant.clientId}`)) continue;
         delete this.state.unlockGrants[id];
         ended++;
       }
