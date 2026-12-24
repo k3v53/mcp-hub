@@ -31,6 +31,7 @@ import { CONFIG_POLL_INTERVAL_MS, IDLE_TIMEOUT_MS, UNLOCK_SWEEP_INTERVAL_MS } fr
 import { UnlockSweep } from './unlock/sweep.js';
 import { UnlockGate } from './unlock/gate.js';
 import { createUnlockRoutes } from './unlock/routes.js';
+import { createManagerRoutes } from './manager/routes.js';
 import { describeLock } from './unlock/policy.js';
 import { UnlockRuntime } from './unlock/runtime.js';
 import { ArtifactStore, createArtifactRoutes, parsePathMaps } from './artifacts.js';
@@ -312,6 +313,21 @@ export async function createHub(options: HubOptions) {
       policyFor: server => watcher.current.get(server)?.unlock,
       lockedServers: () => [...watcher.current].filter(([, server]) => server.unlock).map(([name]) => name),
       poke: () => unlockSweep.poke()
+    })
+  );
+  // Operator management panel, sharing the same session cookie as upstream OAuth.
+  app.use(
+    '/manager',
+    createManagerRoutes({
+      store,
+      factors,
+      supervisor,
+      watcher,
+      externalUrl,
+      upstreamAuth,
+      unlockGate,
+      poke: () => unlockSweep.poke(),
+      sessionScope: factors.requiresCode ? 'totp' : ''
     })
   );
   if (artifactStore) app.use('/artifacts', createArtifactRoutes(artifactStore));
