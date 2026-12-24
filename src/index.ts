@@ -32,6 +32,9 @@ import { UnlockSweep } from './unlock/sweep.js';
 import { UnlockGate } from './unlock/gate.js';
 import { createUnlockRoutes } from './unlock/routes.js';
 import { createManagerRoutes } from './manager/routes.js';
+import { createClientsRouter } from './manager/clients.js';
+import { createTokensRouter } from './manager/tokens.js';
+import { createBulkUnlockRouter } from './manager/bulk-unlock.js';
 import { describeLock } from './unlock/policy.js';
 import { UnlockRuntime } from './unlock/runtime.js';
 import { ArtifactStore, createArtifactRoutes, parsePathMaps } from './artifacts.js';
@@ -327,7 +330,16 @@ export async function createHub(options: HubOptions) {
       upstreamAuth,
       unlockGate,
       poke: () => unlockSweep.poke(),
-      sessionScope: factors.requiresCode ? 'totp' : ''
+      sessionScope: factors.requiresCode ? 'totp' : '',
+      clientsRouter: createClientsRouter({ store }),
+      tokensRouter: createTokensRouter({ store, watcher, externalUrl }),
+      bulkUnlockRouter: createBulkUnlockRouter({
+        store,
+        watcher,
+        policyFor: server => watcher.current.get(server)?.unlock,
+        lockedServers: () => [...watcher.current].filter(([, server]) => server.unlock).map(([name]) => name),
+        poke: () => unlockSweep.poke()
+      })
     })
   );
   if (artifactStore) app.use('/artifacts', createArtifactRoutes(artifactStore));
