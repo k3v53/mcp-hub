@@ -14,6 +14,7 @@ import { locksTool, locksWholeServer } from './unlock/policy.js';
 import { MAX_CHILD_DESCRIPTION_CHARS, MAX_CHILD_ERROR_CHARS, childText } from './child-text.js';
 import { searchHubTools, serverDisplayDescription, serverStatusReason, toolOneLineDescription } from './hub-search.js';
 import type { ArtifactStore } from './artifacts.js';
+import type { HubToolDescriptions } from './config.js';
 import { registerImageViewerApp } from './mcp-apps.js';
 
 /**
@@ -320,9 +321,11 @@ export function buildHubServer(
   era: Era,
   gate?: UnlockGate,
   artifacts?: ArtifactStore,
-  instructions?: string
+  instructions?: string,
+  toolDescriptions?: HubToolDescriptions
 ): McpServer {
   const hub = new McpServer({ name: 'mcp-hub', version: VERSION }, instructions ? { instructions } : undefined);
+  const descFor = (name: string, fallback: string): string => toolDescriptions?.[name] ?? fallback;
   // Without a gate (stdio) nothing can unlock, so a whole-locked server stays shut.
   const shutFor = (managed: ManagedServer, ctx: Parameters<typeof callerOf>[0]): boolean =>
     locksWholeServer(managed.config.unlock) && !(gate?.openForEverything(managed, callerOf(ctx)) ?? false);
@@ -343,9 +346,11 @@ export function buildHubServer(
     'list_servers',
     {
       title: 'List MCP servers',
-      description:
+      description: descFor(
+        'list_servers',
         'List all MCP servers available through this hub, with their status. Call this first to see what is available. ' +
-        'Servers marked "hidden" serve their tools only via their own endpoint, but wake_server/sleep_server still manage them.',
+          'Servers marked "hidden" serve their tools only via their own endpoint, but wake_server/sleep_server still manage them.'
+      ),
       inputSchema: z.object({}),
       outputSchema: listServersOutput,
       annotations: READS
@@ -373,9 +378,11 @@ export function buildHubServer(
     'search_tools',
     {
       title: 'Search tools across servers',
-      description:
+      description: descFor(
+        'search_tools',
         'Search tools across all exposed servers by server name/description/instructions/tags, tool name, tool description, and input schema fields (silently, without returning full schemas). ' +
-        'Returns compact paginated results. Prefer this over list_tools for large servers or when you do not know which server holds an action.',
+          'Returns compact paginated results. Prefer this over list_tools for large servers or when you do not know which server holds an action.'
+      ),
       inputSchema: z.object({
         query: z.string().min(1).describe('Keywords to search for (e.g. "create invoice" or "account_id").'),
         server: z.string().optional().describe('Optional server name to narrow the search.'),
@@ -402,7 +409,7 @@ export function buildHubServer(
     'list_tools',
     {
       title: 'List tools of a server',
-      description: 'List the tools of one MCP server with one-line descriptions and optional pagination. Use search_tools for large servers and get_tool_schema before calling a tool.',
+      description: descFor('list_tools', 'List the tools of one MCP server with one-line descriptions and optional pagination. Use search_tools for large servers and get_tool_schema before calling a tool.'),
       inputSchema: z.object({
         server: z.string().describe('Server name from list_servers'),
         limit: z.number().int().min(1).max(100).optional().describe('Optional max tools to return.'),
@@ -443,7 +450,7 @@ export function buildHubServer(
     'get_tool_schema',
     {
       title: 'Get the full schema of one or more tools',
-      description: 'Get the full description and JSON input schema of one tool (or a batch via "tools"), needed to construct arguments for call_tool.',
+      description: descFor('get_tool_schema', 'Get the full description and JSON input schema of one tool (or a batch via "tools"), needed to construct arguments for call_tool.'),
       inputSchema: z.object({
         server: z.string().describe('Server name from list_servers'),
         tool: z.string().optional().describe('Single tool name from list_tools or search_tools'),
@@ -513,7 +520,7 @@ export function buildHubServer(
     'call_tool',
     {
       title: 'Call a tool on a server',
-      description: 'Call a tool on one of the MCP servers. Arguments must match the schema from get_tool_schema.',
+      description: descFor('call_tool', 'Call a tool on one of the MCP servers. Arguments must match the schema from get_tool_schema.'),
       inputSchema: z.object({
         server: z.string().describe('Server name from list_servers'),
         tool: z.string().describe('Tool name from list_tools'),
@@ -600,7 +607,7 @@ export function buildHubServer(
     'wake_server',
     {
       title: 'Wake a sleeping server',
-      description: 'Start an on-demand server now so its first tool call is fast. No-op if it is already running.',
+      description: descFor('wake_server', 'Start an on-demand server now so its first tool call is fast. No-op if it is already running.'),
       inputSchema: z.object({ server: z.string().describe('Server name from list_servers') }),
       outputSchema: wakeServerOutput,
       annotations: LIFECYCLE
@@ -625,7 +632,7 @@ export function buildHubServer(
     'sleep_server',
     {
       title: 'Put a server to sleep',
-      description: 'Stop an on-demand server immediately instead of waiting for its idle timeout. It restarts automatically on the next tool call.',
+      description: descFor('sleep_server', 'Stop an on-demand server immediately instead of waiting for its idle timeout. It restarts automatically on the next tool call.'),
       inputSchema: z.object({ server: z.string().describe('Server name from list_servers') }),
       outputSchema: sleepServerOutput,
       annotations: LIFECYCLE
@@ -659,9 +666,11 @@ export function buildHubServer(
       'request_unlock',
       {
         title: 'Ask the user to unlock a server',
-        description:
+        description: descFor(
+          'request_unlock',
           'Get a link the user opens to unlock a locked server for you, before you call its tools. Give the user the url; never open it yourself. ' +
-          'list_servers shows which servers are locked.',
+            'list_servers shows which servers are locked.'
+        ),
         inputSchema: z.object({ server: z.string().describe('Server name from list_servers') }),
         outputSchema: unlockStatusOutput,
         annotations: LIFECYCLE
@@ -691,7 +700,7 @@ export function buildHubServer(
       'lock_server',
       {
         title: 'Lock a server again',
-        description: 'End your unlocks of a server now, once you are done with it. It can never unlock anything.',
+        description: descFor('lock_server', 'End your unlocks of a server now, once you are done with it. It can never unlock anything.'),
         inputSchema: z.object({ server: z.string().describe('Server name from list_servers') }),
         outputSchema: lockServerOutput,
         annotations: LIFECYCLE
@@ -711,9 +720,11 @@ export function buildHubServer(
       'describe_connection',
       {
         title: 'Describe this connection',
-        description:
+        description: descFor(
+          'describe_connection',
           'Report how you are connected to this hub right now: the protocol era, and whether a server could ask you a question mid-call. ' +
-          'Name a server to include its own switch and era in the answer.',
+            'Name a server to include its own switch and era in the answer.'
+        ),
         inputSchema: z.object({
           server: z.string().optional().describe('Server name from list_servers. Omit to ask about the connection alone.')
         }),

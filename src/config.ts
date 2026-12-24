@@ -850,6 +850,38 @@ export function loadInstructions(filePath: string): string | undefined {
   return parseInstructions(fs.readFileSync(filePath, 'utf8'));
 }
 
+export type HubToolDescriptions = Record<string, string>;
+
+export function parseToolDescriptions(json: string): HubToolDescriptions | undefined {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(json);
+  } catch (error) {
+    throw new ConfigError(`Config is not valid JSON: ${(error as Error).message}`);
+  }
+  if (typeof raw !== 'object' || raw === null) {
+    throw new ConfigError('Config must be a JSON object');
+  }
+  const value = (raw as Record<string, unknown>).toolDescriptions;
+  if (value === undefined) return undefined;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new ConfigError('Config: "toolDescriptions" must be an object mapping tool names to strings');
+  }
+  const out: HubToolDescriptions = {};
+  for (const [toolName, desc] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof desc !== 'string') {
+      throw new ConfigError(`Config: "toolDescriptions.${toolName}" must be a string`);
+    }
+    const trimmed = desc.trim();
+    if (trimmed.length > 0) out[toolName] = trimmed;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function loadToolDescriptions(filePath: string): HubToolDescriptions | undefined {
+  return parseToolDescriptions(fs.readFileSync(filePath, 'utf8'));
+}
+
 export function loadConfig(filePath: string, env: NodeJS.ProcessEnv = process.env, options?: ParseOptions): HubConfig {
   return parseConfig(fs.readFileSync(filePath, 'utf8'), env, options);
 }
@@ -909,7 +941,8 @@ export class ConfigWatcher extends EventEmitter {
     private readonly pollIntervalMs = CONFIG_POLL_INTERVAL_MS,
     private readonly parseOptions?: ParseOptions,
     private readonly validate?: (config: HubConfig) => void,
-    public instructions?: string
+    public instructions?: string,
+    public toolDescriptions?: HubToolDescriptions
   ) {
     super();
   }
@@ -938,9 +971,11 @@ export class ConfigWatcher extends EventEmitter {
   private reload(): void {
     let next: HubConfig;
     let nextInstructions: string | undefined;
+    let nextToolDescriptions: HubToolDescriptions | undefined;
     try {
       next = loadConfig(this.filePath, this.env, this.parseOptions);
       nextInstructions = loadInstructions(this.filePath);
+      nextToolDescriptions = loadToolDescriptions(this.filePath);
       this.validate?.(next);
     } catch (error) {
       // Keep running with the previous config; a broken edit must not take the hub down.
@@ -949,9 +984,11 @@ export class ConfigWatcher extends EventEmitter {
     }
     const diff = diffConfigs(this.current, next);
     const instructionsChanged = nextInstructions !== this.instructions;
-    if (diff.added.length === 0 && diff.removed.length === 0 && diff.changed.length === 0 && !diff.retuned && !instructionsChanged) return;
+    const toolDescriptionsChanged = JSON.stringify(nextToolDescriptions) !== JSON.stringify(this.toolDescriptions);
+    if (diff.added.length === 0 && diff.removed.length === 0 && diff.changed.length === 0 && !diff.retuned && !instructionsChanged && !toolDescriptionsChanged) return;
     this.current = next;
     this.instructions = nextInstructions;
+    this.toolDescriptions = nextToolDescriptions;
     this.emit('change', next, diff);
   }
 

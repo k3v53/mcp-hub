@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
-import { loadConfig, loadInstructions, parseConfig, ConfigWatcher, warnMutableDockerImages, type HubConfig } from './config.js';
+import { loadConfig, loadInstructions, loadToolDescriptions, parseConfig, ConfigWatcher, warnMutableDockerImages, type HubConfig, type HubToolDescriptions } from './config.js';
 import { Supervisor, UpstreamAuthRegistry } from './supervisor.js';
 import { AuthStore } from './auth/store.js';
 import { ToolCache } from './tool-cache.js';
@@ -64,11 +64,12 @@ function toStderr(...args: unknown[]): void {
  * The HTTP entrypoint keeps its hard failure: there the file is a deployment
  * artefact, and starting empty would silently serve 404s for every path.
  */
-function loadOrEmpty(configPath: string): { config: HubConfig; instructions?: string } {
+function loadOrEmpty(configPath: string): { config: HubConfig; instructions?: string; toolDescriptions?: HubToolDescriptions } {
   try {
     return {
       config: loadConfig(configPath, process.env, parseOptions),
-      instructions: loadInstructions(configPath)
+      instructions: loadInstructions(configPath),
+      toolDescriptions: loadToolDescriptions(configPath)
     };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -112,6 +113,7 @@ export function createStdioHub(options: StdioHubOptions) {
   const loaded = loadOrEmpty(options.configPath);
   const config = loaded.config;
   let instructions = loaded.instructions;
+  let toolDescriptions = loaded.toolDescriptions;
   warnMutableDockerImages(config);
 
   const idleTimeoutMinutes = options.idleTimeoutMinutes ?? 60;
@@ -138,9 +140,10 @@ export function createStdioHub(options: StdioHubOptions) {
     .reapOrphans()
     .catch(error => console.error(`mcp-hub: could not reap sandbox containers: ${(error as Error).message}`));
 
-  const watcher = new ConfigWatcher(options.configPath, config, process.env, CONFIG_POLL_INTERVAL_MS, parseOptions, undefined, instructions);
+  const watcher = new ConfigWatcher(options.configPath, config, process.env, CONFIG_POLL_INTERVAL_MS, parseOptions, undefined, instructions, toolDescriptions);
   watcher.on('change', (next, diff) => {
     instructions = watcher.instructions;
+    toolDescriptions = watcher.toolDescriptions;
     warnMutableDockerImages(next);
     console.log(`mcp-hub: config changed (added: ${diff.added.join(',') || '-'} removed: ${diff.removed.join(',') || '-'} changed: ${diff.changed.join(',') || '-'})`);
     void supervisor.applyDiff(next, diff);
@@ -164,7 +167,7 @@ export function createStdioHub(options: StdioHubOptions) {
   // A factory rather than an instance: the entry point below decides the era
   // from the opening exchange and pins one instance to the connection, and it
   // can only do that if it owns the construction.
-  return { build: (era: Era) => buildHubServer(supervisor, requestStateSecret, era, undefined, undefined, instructions), supervisor, watcher };
+  return { build: (era: Era) => buildHubServer(supervisor, requestStateSecret, era, undefined, undefined, instructions, toolDescriptions), supervisor, watcher };
 }
 
 export async function runStdio(options: StdioHubOptions): Promise<void> {

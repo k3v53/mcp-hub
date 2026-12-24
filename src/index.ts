@@ -3,7 +3,7 @@ import path from 'node:path';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { requireBearerAuth } from '@modelcontextprotocol/express';
-import { loadConfig, loadInstructions, ConfigWatcher, warnMutableDockerImages } from './config.js';
+import { loadConfig, loadInstructions, loadToolDescriptions, ConfigWatcher, warnMutableDockerImages } from './config.js';
 import { Supervisor, UpstreamAuthRegistry } from './supervisor.js';
 import { ToolCache } from './tool-cache.js';
 import { warnSingleFileMount } from './mount-check.js';
@@ -111,6 +111,7 @@ export async function createHub(options: HubOptions) {
   const parseOptions = { warn: (message: string) => console.warn(message) };
   const config = loadConfig(options.configPath, process.env, parseOptions);
   let instructions = loadInstructions(options.configPath);
+  let toolDescriptions = loadToolDescriptions(options.configPath);
   warnMutableDockerImages(config);
   warnSingleFileMount(options.configPath, 'mcp-hub');
   if (options.defaultResource !== undefined) {
@@ -191,7 +192,7 @@ export async function createHub(options: HubOptions) {
         `storage=${process.env.MCP_ARTIFACT_DIR ? process.env.MCP_ARTIFACT_DIR : `ram:${Math.round(ARTIFACT_MAX_MEMORY_BYTES / (1024 * 1024))}MB`})`
     );
   }
-  const hubRoute = createRoute(era => buildHubServer(supervisor, store.cookieSecret, era, unlockGate, artifactStore, instructions).server, {
+  const hubRoute = createRoute(era => buildHubServer(supervisor, store.cookieSecret, era, unlockGate, artifactStore, instructions, toolDescriptions).server, {
     label: '/hub',
     // Every child, because the aggregate's tool list spans all of them.
     onDemandChange: () => supervisor.reconcileAll()
@@ -203,9 +204,10 @@ export async function createHub(options: HubOptions) {
     .reapOrphans()
     .catch(error => console.error(`mcp-hub: could not reap sandbox containers: ${(error as Error).message}`));
 
-  const watcher = new ConfigWatcher(options.configPath, config, process.env, CONFIG_POLL_INTERVAL_MS, parseOptions, undefined, instructions);
+  const watcher = new ConfigWatcher(options.configPath, config, process.env, CONFIG_POLL_INTERVAL_MS, parseOptions, undefined, instructions, toolDescriptions);
   watcher.on('change', (next, diff) => {
     instructions = watcher.instructions;
+    toolDescriptions = watcher.toolDescriptions;
     warnMutableDockerImages(next);
     announceLocks(next);
     console.log(`mcp-hub: config changed (added: ${diff.added.join(',') || '-'} removed: ${diff.removed.join(',') || '-'} changed: ${diff.changed.join(',') || '-'}${diff.retuned ? ` unlock settings: ${diff.retuned.join(',')}` : ''})`);
