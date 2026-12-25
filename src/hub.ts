@@ -150,6 +150,13 @@ const wakeServerOutput = z.object({ name: z.string(), status: serverStatus, tool
 
 const sleepServerOutput = z.object({ name: z.string(), status: serverStatus });
 
+const sleepOutput = z.object({
+  requestedSeconds: z.number(),
+  elapsedMs: z.number().int(),
+  startedAt: z.string(),
+  endedAt: z.string()
+});
+
 function toolError(message: string): CallToolResult {
   return { content: [{ type: 'text', text: message }], isError: true };
 }
@@ -511,6 +518,31 @@ export function buildHubServer(supervisor: Supervisor, secret: string, era: Era,
       if (!managed.onDemand) return toolError(`Server "${server}" is always running.`);
       await managed.sleep();
       return structured({ name: managed.name, status: managed.state });
+    }
+  );
+
+  hub.registerTool(
+    'sleep',
+    {
+      title: 'Sleep for N seconds',
+      description: 'Wait for the specified number of seconds before returning start/end timestamps and elapsed duration.',
+      inputSchema: z.object({
+        seconds: z.number().min(0).max(300).describe('Number of seconds to sleep (0 to 300).')
+      }),
+      outputSchema: sleepOutput,
+      annotations: READS
+    },
+    async ({ seconds }) => {
+      const startMs = Date.now();
+      const startedAt = new Date(startMs).toISOString();
+      await new Promise<void>(resolve => setTimeout(resolve, Math.round(seconds * 1000)));
+      const endMs = Date.now();
+      return structured({
+        requestedSeconds: seconds,
+        elapsedMs: endMs - startMs,
+        startedAt,
+        endedAt: new Date(endMs).toISOString()
+      });
     }
   );
 
