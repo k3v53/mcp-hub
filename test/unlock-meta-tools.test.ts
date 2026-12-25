@@ -50,7 +50,7 @@ describe('a hub that locks nothing', () => {
       const names = (await client.listTools()).tools.map(tool => tool.name);
       expect(names).not.toContain('request_unlock');
       expect(names).not.toContain('lock_server');
-      expect(names).toHaveLength(6);
+      expect(names).toHaveLength(7);
       await client.close();
     } finally {
       await stop();
@@ -84,11 +84,11 @@ describe('a hub that locks servers', () => {
   it('shows in list_servers what is locked for the caller', async () => {
     const { client, clientId } = await hubClient(started.hub, started.baseUrl);
     const byName = async () =>
-      Object.fromEntries((structured(await client.callTool({ name: 'list_servers', arguments: {} })).servers as Array<Record<string, unknown>>).map(s => [s.name, s]));
+      Object.fromEntries((structured(await client.callTool({ name: 'list_servers', arguments: { includeLocked: true } })).servers as Array<Record<string, unknown>>).map(s => [s.name, s]));
     let servers = await byName();
-    expect(servers.listed).toMatchObject({ locked: true, lockedTools: ['get-sum', 'get-env'] });
+    expect(servers.listed).toMatchObject({ locked: true, lockedToolCount: 2 });
     expect(servers.whole).toMatchObject({ locked: true });
-    expect(servers.whole).not.toHaveProperty('lockedTools');
+    expect(servers.whole).not.toHaveProperty('lockedToolCount');
     expect(servers.plain).not.toHaveProperty('locked');
     const until = Date.now() + 600_000;
     started.hub.store.addUnlockGrant({ server: 'whole', clientId, kind: 'window', grantedAt: Date.now(), expiresAt: until, by: 'cli' });
@@ -142,7 +142,7 @@ describe('a hub over stdio', () => {
       await client.connect(clientTransport);
       const names = (await client.listTools()).tools.map(tool => tool.name);
       expect(names).not.toContain('request_unlock');
-      const servers = structured(await client.callTool({ name: 'list_servers', arguments: {} })).servers as Array<Record<string, unknown>>;
+      const servers = structured(await client.callTool({ name: 'list_servers', arguments: { includeLocked: true } })).servers as Array<Record<string, unknown>>;
       expect(servers[0]).toMatchObject({ name: 'whole', locked: true });
       await client.close();
     } finally {

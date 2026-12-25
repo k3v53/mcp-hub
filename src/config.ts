@@ -20,7 +20,16 @@ import { CONFIG_POLL_INTERVAL_MS } from './timings.js';
  * local server from on-demand lifecycling) and `idleMinutes` (per-server
  * override of the global idle timeout).
  */
-export interface StdioServerConfig extends ToolFilterConfig, PassthroughConfig, SubscriptionsConfig, UnlockConfig {
+export interface ServerMetaConfig {
+  /** Optional custom description overriding the upstream server title/name in /hub. */
+  description?: string;
+  /** Optional usage instructions for this server, exposed in /hub list_servers and list_tools. */
+  instructions?: string;
+  /** Optional tags used by hub search_tools to improve matching without bloating list_servers. */
+  tags?: string[];
+}
+
+export interface StdioServerConfig extends ToolFilterConfig, ServerMetaConfig, PassthroughConfig, SubscriptionsConfig, UnlockConfig {
   kind: 'stdio';
   command: string;
   args: string[];
@@ -81,7 +90,7 @@ export interface KubernetesScaleConfig {
   readyTimeoutMs: number;
 }
 
-export interface RemoteServerConfig extends ToolFilterConfig, PassthroughConfig, SubscriptionsConfig, UnlockConfig {
+export interface RemoteServerConfig extends ToolFilterConfig, ServerMetaConfig, PassthroughConfig, SubscriptionsConfig, UnlockConfig {
   kind: 'remote';
   transport: 'http' | 'sse';
   url: string;
@@ -110,7 +119,7 @@ export interface RemoteServerConfig extends ToolFilterConfig, PassthroughConfig,
  * (the hub supervises). A knob that can only weaken the sandbox is a knob the
  * policy would have to defend.
  */
-export interface DockerServerConfig extends ToolFilterConfig, PassthroughConfig, SubscriptionsConfig, UnlockConfig {
+export interface DockerServerConfig extends ToolFilterConfig, ServerMetaConfig, PassthroughConfig, SubscriptionsConfig, UnlockConfig {
   kind: 'docker';
   image: string;
   /** `never` (default) fails when the image is absent; `missing` lets the hub pull it. */
@@ -151,7 +160,7 @@ export interface DockerServerConfig extends ToolFilterConfig, PassthroughConfig,
  * started by whoever owns the Compose file, and the hub needs no Docker access
  * at all. A Unix socket in a shared volume even works with `network_mode: none`.
  */
-export interface SocketServerConfig extends ToolFilterConfig, PassthroughConfig, SubscriptionsConfig, UnlockConfig {
+export interface SocketServerConfig extends ToolFilterConfig, ServerMetaConfig, PassthroughConfig, SubscriptionsConfig, UnlockConfig {
   kind: 'socket';
   transport: 'unix' | 'tcp';
   socketPath?: string;
@@ -230,7 +239,7 @@ export interface ParseOptions {
   warn?: (message: string) => void;
 }
 
-const COMMON_KEYS = ['type', 'hub', 'allowTools', 'denyTools', 'passthrough', 'subscriptions', 'unlock'];
+const COMMON_KEYS = ['type', 'hub', 'description', 'instructions', 'tags', 'allowTools', 'denyTools', 'passthrough', 'subscriptions', 'unlock'];
 const LIFECYCLE_KEYS = ['keepAlive', 'idleMinutes'];
 const KNOWN_KEYS: Record<ServerConfig['kind'], ReadonlySet<string>> = {
   stdio: new Set([...COMMON_KEYS, ...LIFECYCLE_KEYS, 'command', 'args', 'env']),
@@ -688,10 +697,34 @@ function parseSocketServer(name: string, entry: Record<string, unknown>, type: '
   return { kind: 'socket', transport: 'tcp', host: expand(entry.host), port: port as number, hub };
 }
 
+function parseServerMeta(name: string, entry: Record<string, unknown>): ServerMetaConfig {
+  const out: ServerMetaConfig = {};
+  if (entry.description !== undefined) {
+    if (typeof entry.description !== 'string') {
+      throw new ConfigError(`Server "${name}": "description" must be a string`);
+    }
+    const trimmed = entry.description.trim();
+    if (trimmed.length > 0) out.description = trimmed;
+  }
+  if (entry.instructions !== undefined) {
+    if (typeof entry.instructions !== 'string') {
+      throw new ConfigError(`Server "${name}": "instructions" must be a string`);
+    }
+    const trimmed = entry.instructions.trim();
+    if (trimmed.length > 0) out.instructions = trimmed;
+  }
+  if (entry.tags !== undefined) {
+    const rawTags = requireStringArray(name, 'tags', entry.tags);
+    const cleaned = rawTags.map(t => t.trim()).filter(t => t.length > 0);
+    if (cleaned.length > 0) out.tags = cleaned;
+  }
+  return out;
+}
+
 function parseServer(name: string, entry: Record<string, unknown>, env: NodeJS.ProcessEnv, options?: ParseOptions): ServerConfig {
   const expand = expanderFor(env, options);
   const hub = entry.hub !== false;
-  const toolFilter = { ...parseToolFilter(name, entry), ...parsePassthrough(name, entry), ...parseSubscriptions(name, entry), ...parseUnlock(name, entry) };
+  const toolFilter = { ...parseToolFilter(name, entry), ...parseServerMeta(name, entry), ...parsePassthrough(name, entry), ...parseSubscriptions(name, entry), ...parseUnlock(name, entry) };
   if (entry.hub !== undefined && typeof entry.hub !== 'boolean') {
     throw new ConfigError(`Server "${name}": "hub" must be a boolean`);
   }
@@ -794,6 +827,61 @@ export function parseConfig(json: string, env: NodeJS.ProcessEnv = process.env, 
   return result;
 }
 
+export function parseInstructions(json: string): string | undefined {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(json);
+  } catch (error) {
+    throw new ConfigError(`Config is not valid JSON: ${(error as Error).message}`);
+  }
+  if (typeof raw !== 'object' || raw === null) {
+    throw new ConfigError('Config must be a JSON object');
+  }
+  const value = (raw as Record<string, unknown>).instructions;
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw new ConfigError('Config: "instructions" must be a string');
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function loadInstructions(filePath: string): string | undefined {
+  return parseInstructions(fs.readFileSync(filePath, 'utf8'));
+}
+
+export type HubToolDescriptions = Record<string, string>;
+
+export function parseToolDescriptions(json: string): HubToolDescriptions | undefined {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(json);
+  } catch (error) {
+    throw new ConfigError(`Config is not valid JSON: ${(error as Error).message}`);
+  }
+  if (typeof raw !== 'object' || raw === null) {
+    throw new ConfigError('Config must be a JSON object');
+  }
+  const value = (raw as Record<string, unknown>).toolDescriptions;
+  if (value === undefined) return undefined;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new ConfigError('Config: "toolDescriptions" must be an object mapping tool names to strings');
+  }
+  const out: HubToolDescriptions = {};
+  for (const [toolName, desc] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof desc !== 'string') {
+      throw new ConfigError(`Config: "toolDescriptions.${toolName}" must be a string`);
+    }
+    const trimmed = desc.trim();
+    if (trimmed.length > 0) out[toolName] = trimmed;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function loadToolDescriptions(filePath: string): HubToolDescriptions | undefined {
+  return parseToolDescriptions(fs.readFileSync(filePath, 'utf8'));
+}
+
 export function loadConfig(filePath: string, env: NodeJS.ProcessEnv = process.env, options?: ParseOptions): HubConfig {
   return parseConfig(fs.readFileSync(filePath, 'utf8'), env, options);
 }
@@ -817,8 +905,10 @@ export interface ConfigDiff {
 }
 
 /** Only the presence of `unlock` restarts a child, not its contents. */
+/** Only the presence of `unlock` restarts a child, and metadata (`description`, `instructions`, `tags`) hot-reloads in place. */
 export function restartFingerprint(config: ServerConfig): string {
-  return JSON.stringify(config.unlock === undefined ? config : { ...config, unlock: true });
+  const { description: _description, instructions: _instructions, tags: _tags, ...rest } = config;
+  return JSON.stringify(rest.unlock === undefined ? rest : { ...rest, unlock: true });
 }
 
 export function diffConfigs(before: HubConfig, after: HubConfig): ConfigDiff {
@@ -850,7 +940,9 @@ export class ConfigWatcher extends EventEmitter {
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly pollIntervalMs = CONFIG_POLL_INTERVAL_MS,
     private readonly parseOptions?: ParseOptions,
-    private readonly validate?: (config: HubConfig) => void
+    private readonly validate?: (config: HubConfig) => void,
+    public instructions?: string,
+    public toolDescriptions?: HubToolDescriptions
   ) {
     super();
   }
@@ -878,8 +970,12 @@ export class ConfigWatcher extends EventEmitter {
 
   private reload(): void {
     let next: HubConfig;
+    let nextInstructions: string | undefined;
+    let nextToolDescriptions: HubToolDescriptions | undefined;
     try {
       next = loadConfig(this.filePath, this.env, this.parseOptions);
+      nextInstructions = loadInstructions(this.filePath);
+      nextToolDescriptions = loadToolDescriptions(this.filePath);
       this.validate?.(next);
     } catch (error) {
       // Keep running with the previous config; a broken edit must not take the hub down.
@@ -887,8 +983,12 @@ export class ConfigWatcher extends EventEmitter {
       return;
     }
     const diff = diffConfigs(this.current, next);
-    if (diff.added.length === 0 && diff.removed.length === 0 && diff.changed.length === 0 && !diff.retuned) return;
+    const instructionsChanged = nextInstructions !== this.instructions;
+    const toolDescriptionsChanged = JSON.stringify(nextToolDescriptions) !== JSON.stringify(this.toolDescriptions);
+    if (diff.added.length === 0 && diff.removed.length === 0 && diff.changed.length === 0 && !diff.retuned && !instructionsChanged && !toolDescriptionsChanged) return;
     this.current = next;
+    this.instructions = nextInstructions;
+    this.toolDescriptions = nextToolDescriptions;
     this.emit('change', next, diff);
   }
 

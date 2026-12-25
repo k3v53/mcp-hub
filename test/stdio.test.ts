@@ -99,6 +99,7 @@ describe('stdio mode', () => {
       'get_tool_schema',
       'list_servers',
       'list_tools',
+      'search_tools',
       'sleep_server',
       'wake_server'
     ]);

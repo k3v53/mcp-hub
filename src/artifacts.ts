@@ -129,7 +129,7 @@ function sanitizeFilename(name: string | undefined, id: string, ext: string): st
   return base || `${id}.${ext}`;
 }
 
-function formatBytes(bytes: number): string {
+export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
@@ -225,6 +225,27 @@ export class ArtifactStore {
     return { id, size, expiresAt, url, filename, mimeType };
   }
 
+  /**
+   * Returns artifact metadata without reading file bytes from disk.
+   * Deletes expired entries lazily just like `get()`.
+   */
+  inspect(id: string): { id: string; mimeType: string; filename: string; size: number; expiresAt: number; inline: boolean } | undefined {
+    const entry = this.entries.get(id);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= this.now()) {
+      this.delete(id);
+      return undefined;
+    }
+    return {
+      id: entry.id,
+      mimeType: entry.mimeType,
+      filename: entry.filename,
+      size: entry.size,
+      expiresAt: entry.expiresAt,
+      inline: entry.inline
+    };
+  }
+
   get(id: string): { mimeType: string; filename: string; inline: boolean; data: Buffer } | undefined {
     const entry = this.entries.get(id);
     if (!entry) return undefined;
@@ -289,6 +310,13 @@ export class ArtifactStore {
   }
 }
 
+/**
+ * Adds URL fallbacks for non-text content without replacing the MCP content
+ * blocks. In particular, native `image` blocks must remain in `content` with
+ * their original base64 data and MIME type: the downstream MCP host, not the
+ * hub, decides whether and how to render them inline. The artifact URL is an
+ * additional compatibility path for hosts that cannot render binary blocks.
+ */
 export function transformToolResult(result: CallToolResult, store: ArtifactStore | undefined): CallToolResult {
   if (!store || !Array.isArray(result.content) || result.content.length === 0) return result;
   const ttlMinutes = Math.max(1, Math.round(store.ttlMs / 60_000));

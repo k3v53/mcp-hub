@@ -11,8 +11,11 @@ import { REVISION, unknownToLockedServer, type Era } from './proxy.js';
 import { callerOf } from './unlock/gate.js';
 import type { UnlockGate } from './unlock/gate.js';
 import { locksTool, locksWholeServer } from './unlock/policy.js';
-import { MAX_CHILD_DESCRIPTION_CHARS, MAX_CHILD_ERROR_CHARS, MAX_CHILD_TITLE_CHARS, childText } from './child-text.js';
+import { MAX_CHILD_DESCRIPTION_CHARS, MAX_CHILD_ERROR_CHARS, childText } from './child-text.js';
+import { searchHubTools, serverDisplayDescription, serverStatusReason, toolOneLineDescription } from './hub-search.js';
 import type { ArtifactStore } from './artifacts.js';
+import type { HubToolDescriptions } from './config.js';
+import { registerImageViewerApp } from './mcp-apps.js';
 
 /**
  * A meta-tool answer, in both channels at once.
@@ -71,22 +74,44 @@ const serverStatus = z
  */
 const foreignDocument = z.looseObject({}).meta({ additionalProperties: true });
 
+const DEFAULT_LIST_SERVER_STATUSES: ServerState[] = ['up', 'starting', 'sleeping'];
+
+const omittedServersOutput = z
+  .object({
+    starting: z.number().int().optional(),
+    up: z.number().int().optional(),
+    down: z.number().int().optional(),
+    stopped: z.number().int().optional(),
+    sleeping: z.number().int().optional(),
+    unauthorized: z.number().int().optional(),
+    locked: z.number().int().optional(),
+    hidden: z.number().int().optional()
+  })
+  .describe('Counts of servers excluded by active filters; absent when nothing was omitted.');
+
 const listServersOutput = z.object({
+  instructions: z
+    .string()
+    .optional()
+    .describe('Operator instructions and conventions for working with this hub and its servers.'),
   servers: z.array(
     z.object({
       name: z.string().describe('Name to pass to the other tools.'),
-      description: z.string().describe("The child's own title, empty if it has never connected."),
+      description: z.string().describe("Configured custom description if set, otherwise the child's own title/name."),
+      instructions: z.string().optional().describe('Operator usage instructions for this server, if configured.'),
       status: serverStatus,
+      statusReason: z.string().optional().describe('Short reason when a server is down, unauthorized, or failed to wake.'),
       toolCount: z.number().int().describe('Tools this server offers through the hub, after its filter.'),
       hidden: z
         .literal(true)
         .optional()
         .describe('Present only for a server whose tools are served by its own endpoint alone.'),
       locked: z.boolean().optional().describe('Present for a server with locked tools: whether they are locked for you right now.'),
-      lockedTools: z.array(z.string()).optional().describe('The locked tools, as name patterns; absent when every tool is locked.'),
+      lockedToolCount: z.number().int().optional().describe('Number of locked tool patterns when only part of the server is locked.'),
       unlockedUntil: z.string().optional().describe('When your unlock ends, if you hold one (ISO 8601).')
     })
-  )
+  ),
+  omitted: omittedServersOutput.optional()
 });
 
 const unlockStatusOutput = z.object({
@@ -103,10 +128,17 @@ const lockServerOutput = z.object({ server: z.string(), locked: z.literal(true),
 
 const listToolsOutput = z.object({
   server: z.string(),
+  instructions: z.string().optional().describe('Operator usage instructions for this server, if configured.'),
+  total: z.number().int().optional(),
+  offset: z.number().int().optional(),
+  limit: z.number().int().optional(),
+  hasMore: z.boolean().optional(),
+  nextOffset: z.number().int().optional(),
   tools: z.array(
     z.object({
       name: z.string(),
       description: z.string().describe('First line only, capped at 120 characters.'),
+      locked: z.literal(true).optional().describe('Present when this tool matches the server unlock policy.'),
       annotations: foreignDocument.optional().describe("The child's own annotations, verbatim; absent if it declared none."),
       hasOutputSchema: z
         .literal(true)
@@ -116,7 +148,40 @@ const listToolsOutput = z.object({
   )
 });
 
-const getToolSchemaOutput = z.object({
+const searchToolsOutput = z.object({
+  query: z.string(),
+  total: z.number().int(),
+  offset: z.number().int(),
+  limit: z.number().int(),
+  hasMore: z.boolean(),
+  nextOffset: z.number().int().optional(),
+  matchMode: z.literal('partial').optional().describe('Present when no tool matched every token and results fell back to partial OR matching.'),
+  results: z.array(
+    z.object({
+      server: z.string(),
+      tool: z.string(),
+      description: z.string().describe('One-line summary, capped at 120 characters.'),
+      status: serverStatus,
+      locked: z.literal(true).optional(),
+      matchedIn: z.array(z.enum(['tool', 'server', 'description', 'schema'])),
+      matchedFields: z.array(z.string()).optional().describe('Input schema field names that matched, when matchedIn includes schema.'),
+      hasOutputSchema: z.literal(true).optional(),
+      annotations: foreignDocument.optional()
+    })
+  ),
+  unindexedServers: z
+    .array(
+      z.object({
+        name: z.string(),
+        status: serverStatus,
+        description: z.string(),
+        statusReason: z.string().optional()
+      })
+    )
+    .optional()
+});
+
+const singleToolSchema = z.object({
   server: z.string(),
   name: z.string(),
   description: z.string().describe('The full description, untruncated.'),
@@ -126,6 +191,15 @@ const getToolSchemaOutput = z.object({
     .describe('JSON Schema the structuredContent of a call conforms to; absent if the tool declares none.'),
   annotations: foreignDocument.optional()
 });
+
+const getToolSchemaOutput = z.union([
+  singleToolSchema,
+  z.object({
+    server: z.string(),
+    schemas: z.array(singleToolSchema),
+    missing: z.array(z.string()).optional()
+  })
+]);
 
 const describeConnectionOutput = z.object({
   era: z.enum(['modern', 'legacy']).describe('Which protocol era this very call arrived on.'),
@@ -159,12 +233,6 @@ const sleepOutput = z.object({
 
 function toolError(message: string): CallToolResult {
   return { content: [{ type: 'text', text: message }], isError: true };
-}
-
-function firstLine(description: string | undefined): string {
-  if (!description) return '';
-  const line = childText(description, MAX_CHILD_DESCRIPTION_CHARS).split('\n', 1)[0].trim();
-  return line.length > 120 ? `${line.slice(0, 117)}...` : line;
 }
 
 /** A child's failure, as the hub's own error sentence may quote it. */
@@ -270,8 +338,17 @@ const prepare = async (managed: ManagedServer, warm = true): Promise<CallToolRes
  * only thing that varies here is `describe_connection`, which would otherwise
  * have to guess the one fact it exists to report.
  */
-export function buildHubServer(supervisor: Supervisor, secret: string, era: Era, gate?: UnlockGate, artifacts?: ArtifactStore): McpServer {
-  const hub = new McpServer({ name: 'mcp-hub', version: VERSION });
+export function buildHubServer(
+  supervisor: Supervisor,
+  secret: string,
+  era: Era,
+  gate?: UnlockGate,
+  artifacts?: ArtifactStore,
+  instructions?: string,
+  toolDescriptions?: HubToolDescriptions
+): McpServer {
+  const hub = new McpServer({ name: 'mcp-hub', version: VERSION }, instructions ? { instructions } : undefined);
+  const descFor = (name: string, fallback: string): string => toolDescriptions?.[name] ?? fallback;
   // Without a gate (stdio) nothing can unlock, so a whole-locked server stays shut.
   const shutFor = (managed: ManagedServer, ctx: Parameters<typeof callerOf>[0]): boolean =>
     locksWholeServer(managed.config.unlock) && !(gate?.openForEverything(managed, callerOf(ctx)) ?? false);
@@ -281,7 +358,7 @@ export function buildHubServer(supervisor: Supervisor, secret: string, era: Era,
     const window = gate?.windowFor(managed.name, callerOf(ctx));
     return {
       locked: window === undefined,
-      ...(locksWholeServer(policy) ? {} : { lockedTools: policy.tools }),
+      ...(locksWholeServer(policy) ? {} : { lockedToolCount: policy.tools.length }),
       ...(window ? { unlockedUntil: new Date(window.expiresAt).toISOString() } : {})
     };
   };
@@ -292,38 +369,118 @@ export function buildHubServer(supervisor: Supervisor, secret: string, era: Era,
     'list_servers',
     {
       title: 'List MCP servers',
-      description:
+      description: descFor(
+        'list_servers',
         'List all MCP servers available through this hub, with their status. Call this first to see what is available. ' +
-        'Servers marked "hidden" serve their tools only via their own endpoint, but wake_server/sleep_server still manage them.',
-      inputSchema: z.object({}),
+          'Servers marked "hidden" serve their tools only via their own endpoint, but wake_server/sleep_server still manage them.'
+      ),
+      inputSchema: z.object({
+        status: z
+          .array(serverStatus)
+          .optional()
+          .describe('Filter by lifecycle state (defaults to ["up", "starting", "sleeping"]).'),
+        includeLocked: z
+          .boolean()
+          .optional()
+          .describe('Include whole-locked servers (default false). Partially locked servers remain visible.'),
+        includeHidden: z
+          .boolean()
+          .optional()
+          .describe('Include hidden servers served only via their own endpoint (default false).')
+      }),
       outputSchema: listServersOutput,
       annotations: READS
     },
-    async (_args, ctx) =>
-      structured({
-        servers: [...supervisor.servers.values()].map(s => ({
+    async ({ status, includeLocked = false, includeHidden = false }, ctx) => {
+      const allowedStatuses = new Set<ServerState>(status ?? DEFAULT_LIST_SERVER_STATUSES);
+      const servers = [];
+      const omitted: Partial<Record<ServerState | 'locked' | 'hidden', number>> = {};
+
+      for (const s of supervisor.servers.values()) {
+        const isHidden = !s.config.hub;
+        const isWholeLocked = shutFor(s, ctx);
+        const statusAllowed = allowedStatuses.has(s.state);
+
+        if (isHidden && !includeHidden) {
+          omitted.hidden = (omitted.hidden ?? 0) + 1;
+          continue;
+        }
+        if (isWholeLocked && !includeLocked) {
+          omitted.locked = (omitted.locked ?? 0) + 1;
+          continue;
+        }
+        if (!statusAllowed) {
+          omitted[s.state] = (omitted[s.state] ?? 0) + 1;
+          continue;
+        }
+
+        const reasonText = serverStatusReason(s);
+        servers.push({
           name: s.name,
-          // The child's own words, and the one field of this answer that is:
-          // cleaned and cut like a description, never carried verbatim.
-          description: childText((s.serverInfo as { title?: string } | undefined)?.title ?? s.serverInfo?.name, MAX_CHILD_TITLE_CHARS),
+          description: serverDisplayDescription(s),
+          ...(s.config.instructions ? { instructions: s.config.instructions } : {}),
           status: s.state,
+          ...(reasonText ? { statusReason: reasonText } : {}),
           toolCount: s.tools.length,
-          ...(s.config.hub ? {} : { hidden: true as const }),
+          ...(isHidden ? { hidden: true as const } : {}),
           ...lockStatus(s, ctx)
-        }))
-      })
+        });
+      }
+
+      const hasOmitted = Object.keys(omitted).length > 0;
+      return structured({
+        ...(instructions ? { instructions } : {}),
+        servers,
+        ...(hasOmitted ? { omitted } : {})
+      });
+    }
+  );
+
+  hub.registerTool(
+    'search_tools',
+    {
+      title: 'Search tools across servers',
+      description: descFor(
+        'search_tools',
+        'Search tools across all exposed servers by server name/description/instructions/tags, tool name, tool description, and input schema fields (silently, without returning full schemas). ' +
+          'Returns compact paginated results. Prefer this over list_tools for large servers or when you do not know which server holds an action.'
+      ),
+      inputSchema: z.object({
+        query: z.string().min(1).describe('Keywords to search for (e.g. "create invoice" or "account_id").'),
+        server: z.string().optional().describe('Optional server name to narrow the search.'),
+        limit: z.number().int().min(1).max(50).optional().describe('Max results per page (default 15, max 50).'),
+        offset: z.number().int().min(0).optional().describe('Pagination offset (default 0).'),
+        includeSleeping: z.boolean().optional().describe('Include cached tools from sleeping servers (default true).')
+      }),
+      outputSchema: searchToolsOutput,
+      annotations: READS
+    },
+    async args => {
+      if (args.server !== undefined) {
+        const managed = findServer(args.server);
+        if (!managed) return toolError(`Unknown server "${args.server}". Use list_servers to see available servers.`);
+        const hidden = requireExposed(managed);
+        if (hidden) return hidden;
+      }
+      const response = searchHubTools(supervisor.servers.values(), args);
+      return structured(response as unknown as Record<string, unknown>);
+    }
   );
 
   hub.registerTool(
     'list_tools',
     {
       title: 'List tools of a server',
-      description: 'List the tools of one MCP server with one-line descriptions. Use get_tool_schema before calling a tool for the first time.',
-      inputSchema: z.object({ server: z.string().describe('Server name from list_servers') }),
+      description: descFor('list_tools', 'List the tools of one MCP server with one-line descriptions and optional pagination. Use search_tools for large servers and get_tool_schema before calling a tool.'),
+      inputSchema: z.object({
+        server: z.string().describe('Server name from list_servers'),
+        limit: z.number().int().min(1).max(100).optional().describe('Optional max tools to return.'),
+        offset: z.number().int().min(0).optional().describe('Optional pagination offset (default 0).')
+      }),
       outputSchema: listToolsOutput,
       annotations: READS
     },
-    async ({ server }, ctx) => {
+    async ({ server, limit, offset }, ctx) => {
       const managed = findServer(server);
       if (!managed) return toolError(`Unknown server "${server}". Use list_servers to see available servers.`);
       const hidden = requireExposed(managed);
@@ -331,19 +488,20 @@ export function buildHubServer(supervisor: Supervisor, secret: string, era: Era,
       if (!managed.onDemand && managed.state !== 'up') return toolError(`Server "${server}" is ${managed.state}.`);
       const failed = await prepare(managed, !shutFor(managed, ctx));
       if (failed) return failed;
+      const total = managed.tools.length;
+      const start = Math.max(offset ?? 0, 0);
+      const slice = limit !== undefined ? managed.tools.slice(start, start + limit) : managed.tools.slice(start);
+      const hasMore = start + slice.length < total;
+      const paginated = limit !== undefined || start > 0;
       return structured({
         server: managed.name,
-        tools: managed.tools.map(t => ({
+        ...(managed.config.instructions ? { instructions: managed.config.instructions } : {}),
+        ...(paginated ? { total, offset: start, limit: limit ?? slice.length, hasMore, ...(hasMore ? { nextOffset: start + slice.length } : {}) } : {}),
+        tools: slice.map(t => ({
           name: t.name,
-          description: firstLine(t.description),
+          description: toolOneLineDescription(t.description, t.annotations),
+          ...(managed.config.unlock && locksTool(managed.config.unlock, t.name) ? { locked: true as const } : {}),
           ...passThrough(t),
-          // A marker, not the schema itself: this list exists to stay small,
-          // and a page of JSON Schema per tool is what get_tool_schema is for.
-          // Omitted rather than false, for passThrough's reason.
-          //
-          // It stays a marker now that every server this family ships declares
-          // one. A hub runs whatever its config names, and a child written by
-          // somebody else is the ordinary case here, not the odd one.
           ...(t.outputSchema === undefined ? {} : { hasOutputSchema: true as const })
         }))
       });
@@ -353,40 +511,69 @@ export function buildHubServer(supervisor: Supervisor, secret: string, era: Era,
   hub.registerTool(
     'get_tool_schema',
     {
-      title: 'Get the full schema of a tool',
-      description: 'Get the full description and JSON input schema of one tool, needed to construct arguments for call_tool.',
+      title: 'Get the full schema of one or more tools',
+      description: descFor('get_tool_schema', 'Get the full description and JSON input schema of one tool (or a batch via "tools"), needed to construct arguments for call_tool.'),
       inputSchema: z.object({
         server: z.string().describe('Server name from list_servers'),
-        tool: z.string().describe('Tool name from list_tools')
+        tool: z.string().optional().describe('Single tool name from list_tools or search_tools'),
+        tools: z.array(z.string()).min(1).max(20).optional().describe('Multiple tool names to fetch in one call')
       }),
       outputSchema: getToolSchemaOutput,
       annotations: READS
     },
-    async ({ server, tool }, ctx) => {
+    async ({ server, tool, tools }, ctx) => {
+      const requested = [...new Set([...(tool ? [tool] : []), ...(tools ?? [])])];
+      if (requested.length === 0) return toolError('Provide "tool" or "tools".');
+      const isBatch = tools !== undefined;
       const managed = findServer(server);
       if (!managed) return toolError(`Unknown server "${server}". Use list_servers to see available servers.`);
       const hidden = requireExposed(managed);
       if (hidden) return hidden;
-      // Before prepare(): that background-pre-warms a sleeping server, so a
-      // forbidden name would still cost a start even though the lookup below
-      // would fail anyway.
-      const filtered = requireAllowedTool(managed, tool, server);
-      if (filtered) return filtered;
+      // Before prepare(): avoid waking a sleeping server for forbidden names.
+      if (!isBatch) {
+        const filtered = requireAllowedTool(managed, requested[0], server);
+        if (filtered) return filtered;
+      }
+      const allowedNames = isBatch
+        ? requested.filter(name => {
+            if (toolAllowed(managed.config, name)) return true;
+            console.warn(`[${managed.name}] refused "${loggableToolName(name)}": not permitted by allowTools/denyTools`);
+            return false;
+          })
+        : requested;
+      if (allowedNames.length === 0) {
+        return toolError(`Unknown tool(s) on server "${server}". Use list_tools to see available tools.`);
+      }
       const failed = await prepare(managed, !shutFor(managed, ctx));
       if (failed) return failed;
-      const found = managed.tools.find(t => t.name === tool);
-      if (!found) return toolError(`Unknown tool "${tool}" on server "${server}". Use list_tools to see available tools.`);
-      return structured({
+      const serialize = (found: (typeof managed.tools)[number]) => ({
         server: managed.name,
         name: found.name,
         description: childText(found.description, MAX_CHILD_DESCRIPTION_CHARS),
         inputSchema: found.inputSchema,
-        // The reason this tool exists twice over: call_tool hands back the
-        // child's structuredContent, and until this line the caller had no way
-        // to learn what shape it was promised. Verbatim and omitted-when-absent,
-        // exactly as annotations are.
         ...(found.outputSchema === undefined ? {} : { outputSchema: found.outputSchema }),
         ...passThrough(found)
+      });
+      if (!isBatch) {
+        const found = managed.tools.find(t => t.name === requested[0]);
+        if (!found) return toolError(`Unknown tool "${requested[0]}" on server "${server}". Use list_tools to see available tools.`);
+        return structured(serialize(found));
+      }
+      const schemas: ReturnType<typeof serialize>[] = [];
+      const missing: string[] = [];
+      for (const name of requested) {
+        if (!allowedNames.includes(name)) {
+          missing.push(name);
+          continue;
+        }
+        const found = managed.tools.find(t => t.name === name);
+        if (!found) missing.push(name);
+        else schemas.push(serialize(found));
+      }
+      return structured({
+        server: managed.name,
+        schemas,
+        ...(missing.length > 0 ? { missing } : {})
       });
     }
   );
@@ -395,7 +582,7 @@ export function buildHubServer(supervisor: Supervisor, secret: string, era: Era,
     'call_tool',
     {
       title: 'Call a tool on a server',
-      description: 'Call a tool on one of the MCP servers. Arguments must match the schema from get_tool_schema.',
+      description: descFor('call_tool', 'Call a tool on one of the MCP servers. Arguments must match the schema from get_tool_schema.'),
       inputSchema: z.object({
         server: z.string().describe('Server name from list_servers'),
         tool: z.string().describe('Tool name from list_tools'),
@@ -482,7 +669,7 @@ export function buildHubServer(supervisor: Supervisor, secret: string, era: Era,
     'wake_server',
     {
       title: 'Wake a sleeping server',
-      description: 'Start an on-demand server now so its first tool call is fast. No-op if it is already running.',
+      description: descFor('wake_server', 'Start an on-demand server now so its first tool call is fast. No-op if it is already running.'),
       inputSchema: z.object({ server: z.string().describe('Server name from list_servers') }),
       outputSchema: wakeServerOutput,
       annotations: LIFECYCLE
@@ -507,7 +694,7 @@ export function buildHubServer(supervisor: Supervisor, secret: string, era: Era,
     'sleep_server',
     {
       title: 'Put a server to sleep',
-      description: 'Stop an on-demand server immediately instead of waiting for its idle timeout. It restarts automatically on the next tool call.',
+      description: descFor('sleep_server', 'Stop an on-demand server immediately instead of waiting for its idle timeout. It restarts automatically on the next tool call.'),
       inputSchema: z.object({ server: z.string().describe('Server name from list_servers') }),
       outputSchema: sleepServerOutput,
       annotations: LIFECYCLE
@@ -566,9 +753,11 @@ export function buildHubServer(supervisor: Supervisor, secret: string, era: Era,
       'request_unlock',
       {
         title: 'Ask the user to unlock a server',
-        description:
+        description: descFor(
+          'request_unlock',
           'Get a link the user opens to unlock a locked server for you, before you call its tools. Give the user the url; never open it yourself. ' +
-          'list_servers shows which servers are locked.',
+            'list_servers shows which servers are locked.'
+        ),
         inputSchema: z.object({ server: z.string().describe('Server name from list_servers') }),
         outputSchema: unlockStatusOutput,
         annotations: LIFECYCLE
@@ -598,7 +787,7 @@ export function buildHubServer(supervisor: Supervisor, secret: string, era: Era,
       'lock_server',
       {
         title: 'Lock a server again',
-        description: 'End your unlocks of a server now, once you are done with it. It can never unlock anything.',
+        description: descFor('lock_server', 'End your unlocks of a server now, once you are done with it. It can never unlock anything.'),
         inputSchema: z.object({ server: z.string().describe('Server name from list_servers') }),
         outputSchema: lockServerOutput,
         annotations: LIFECYCLE
@@ -618,9 +807,11 @@ export function buildHubServer(supervisor: Supervisor, secret: string, era: Era,
       'describe_connection',
       {
         title: 'Describe this connection',
-        description:
+        description: descFor(
+          'describe_connection',
           'Report how you are connected to this hub right now: the protocol era, and whether a server could ask you a question mid-call. ' +
-          'Name a server to include its own switch and era in the answer.',
+            'Name a server to include its own switch and era in the answer.'
+        ),
         inputSchema: z.object({
           server: z.string().optional().describe('Server name from list_servers. Omit to ask about the connection alone.')
         }),
@@ -665,6 +856,10 @@ export function buildHubServer(supervisor: Supervisor, secret: string, era: Era,
         });
       }
     );
+  }
+
+  if (artifacts) {
+    registerImageViewerApp(hub, artifacts);
   }
 
   return hub;
