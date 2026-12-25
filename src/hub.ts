@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { ManagedServer, ServerState, Supervisor } from './supervisor.js';
 import { VERSION } from './version.js';
 import { forwardToolCall } from './forward.js';
-import { loggableToolName, toolAllowed } from './tool-filter.js';
+import { isReadOnlyTool, loggableToolName, toolAllowed } from './tool-filter.js';
 import { booleanEnv } from './mcp-limits.js';
 import { REFUSAL_REASON, decidePassthrough } from './elicitation.js';
 import { REVISION, unknownToLockedServer, type Era } from './proxy.js';
@@ -578,22 +578,94 @@ export function buildHubServer(
     }
   );
 
+  const callToolInputSchema = z.object({
+    server: z.string().describe('Server name from list_servers'),
+    tool: z.string().describe('Tool name from list_tools'),
+    // `meta` for the same reason as `foreignDocument`: say `true` on the
+    // wire rather than the empty schema zod would write by itself.
+    arguments: z
+      .record(z.string(), z.unknown())
+      .meta({ additionalProperties: true })
+      .optional()
+      .describe('Tool arguments matching its input schema')
+  });
+
+  const executeHubToolCall = async (
+    { server, tool, arguments: args }: { server: string; tool: string; arguments?: Record<string, unknown> },
+    ctx: Parameters<typeof forwardToolCall>[0]['ctx'],
+    readOnlyOnly: boolean
+  ): Promise<CallToolResult | InputRequiredResult> => {
+    const managed = findServer(server);
+    if (!managed) return toolError(`Unknown server "${server}". Use list_servers to see available servers.`);
+    const hidden = requireExposed(managed);
+    if (hidden) return hidden;
+    // Before the wake: hiding is not a boundary here, because the hub
+    // forwards by name. Refusing first also means a forbidden name cannot
+    // start a sleeping server.
+    const filtered = requireAllowedTool(managed, tool, server);
+    if (filtered) return filtered;
+    if (unknownToLockedServer(managed, tool)) return toolError(`Unknown tool "${tool}" on server "${server}". Use list_tools to see available tools.`);
+    if (readOnlyOnly) {
+      if (!managed.onDemand && managed.state !== 'up') return toolError(`Server "${server}" is ${managed.state}, try again later.`);
+      const prepFailed = await prepare(managed, false);
+      if (prepFailed) return prepFailed;
+      const target = managed.tools.find(t => t.name === tool);
+      if (!target) return toolError(`Unknown tool "${tool}" on server "${server}". Use list_tools to see available tools.`);
+      if (!isReadOnlyTool(managed.config, target)) {
+        console.warn(`[${managed.name}] refused read-only call to "${loggableToolName(tool)}": tool is not read-only`);
+        return toolError(`Tool "${tool}" on server "${server}" is not read-only. Use call_tool instead.`);
+      }
+    }
+    let admitted = false;
+    if (locksTool(managed.config.unlock, tool)) {
+      if (!gate) return toolError(`Server "${server}" is locked, and a hub running over stdio cannot unlock it.`);
+      const verdict = gate.checkToolCall({ managed, ctx, via: 'hub', door: '/hub', tool, args });
+      if (!verdict.admit) return verdict.answer;
+      admitted = true;
+    }
+    // The wake stays here rather than being left to the forward, which would
+    // do it too: this endpoint answers with tool results, and "failed to
+    // start" is a different thing for a caller to read than "tool call
+    // failed". Once it is up the forward's own wake is a no-op.
+    if (managed.onDemand && (managed.state !== 'up' || !managed.client)) {
+      try {
+        await managed.wake();
+      } catch (error) {
+        return toolError(`Server "${server}" failed to start: ${reason(error)}`);
+      }
+    }
+    if (managed.state !== 'up' || !managed.client) return toolError(`Server "${server}" is ${managed.state}, try again later.`);
+    gate?.touch(managed.name, callerOf(ctx));
+    try {
+      // Same forwarding rules as the per-server path, from the same code: a
+      // child that asks something reaches the person through this door too.
+      // `via: 'hub'` binds the sealed request state to this endpoint — the
+      // same tool is reachable both ways, and resuming one call through the
+      // other door is not something a caller should be able to do.
+      return await forwardToolCall({
+        managed,
+        tool,
+        params: { name: tool, arguments: (args ?? {}) as Record<string, unknown> },
+        ctx,
+        secret,
+        via: 'hub',
+        admitted,
+        artifacts
+      });
+    } catch (error) {
+      // Aggregate semantics: every failure here is a tool result, never a
+      // protocol error, because six meta-tools stand in for every server and
+      // one unreachable child must not look like a broken hub.
+      return toolError(`Tool call failed: ${reason(error)}`);
+    }
+  };
+
   hub.registerTool(
     'call_tool',
     {
       title: 'Call a tool on a server',
       description: descFor('call_tool', 'Call a tool on one of the MCP servers. Arguments must match the schema from get_tool_schema.'),
-      inputSchema: z.object({
-        server: z.string().describe('Server name from list_servers'),
-        tool: z.string().describe('Tool name from list_tools'),
-        // `meta` for the same reason as `foreignDocument`: say `true` on the
-        // wire rather than the empty schema zod would write by itself.
-        arguments: z
-          .record(z.string(), z.unknown())
-          .meta({ additionalProperties: true })
-          .optional()
-          .describe('Tool arguments matching its input schema')
-      }),
+      inputSchema: callToolInputSchema,
       // No outputSchema, and the only tool here without one. That is a
       // construction rather than an omission: this tool answers with a child's
       // result, so the shape is the child's own and changes with the `tool`
@@ -609,60 +681,21 @@ export function buildHubServer(
       // particular call would do.
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
     },
-    async ({ server, tool, arguments: args }, ctx): Promise<CallToolResult | InputRequiredResult> => {
-      const managed = findServer(server);
-      if (!managed) return toolError(`Unknown server "${server}". Use list_servers to see available servers.`);
-      const hidden = requireExposed(managed);
-      if (hidden) return hidden;
-      // Before the wake: hiding is not a boundary here, because the hub
-      // forwards by name. Refusing first also means a forbidden name cannot
-      // start a sleeping server.
-      const filtered = requireAllowedTool(managed, tool, server);
-      if (filtered) return filtered;
-      if (unknownToLockedServer(managed, tool)) return toolError(`Unknown tool "${tool}" on server "${server}". Use list_tools to see available tools.`);
-      let admitted = false;
-      if (locksTool(managed.config.unlock, tool)) {
-        if (!gate) return toolError(`Server "${server}" is locked, and a hub running over stdio cannot unlock it.`);
-        const verdict = gate.checkToolCall({ managed, ctx, via: 'hub', door: '/hub', tool, args });
-        if (!verdict.admit) return verdict.answer;
-        admitted = true;
-      }
-      // The wake stays here rather than being left to the forward, which would
-      // do it too: this endpoint answers with tool results, and "failed to
-      // start" is a different thing for a caller to read than "tool call
-      // failed". Once it is up the forward's own wake is a no-op.
-      if (managed.onDemand && (managed.state !== 'up' || !managed.client)) {
-        try {
-          await managed.wake();
-        } catch (error) {
-          return toolError(`Server "${server}" failed to start: ${reason(error)}`);
-        }
-      }
-      if (managed.state !== 'up' || !managed.client) return toolError(`Server "${server}" is ${managed.state}, try again later.`);
-      gate?.touch(managed.name, callerOf(ctx));
-      try {
-        // Same forwarding rules as the per-server path, from the same code: a
-        // child that asks something reaches the person through this door too.
-        // `via: 'hub'` binds the sealed request state to this endpoint — the
-        // same tool is reachable both ways, and resuming one call through the
-        // other door is not something a caller should be able to do.
-        return await forwardToolCall({
-          managed,
-          tool,
-          params: { name: tool, arguments: (args ?? {}) as Record<string, unknown> },
-          ctx,
-          secret,
-          via: 'hub',
-          admitted,
-          artifacts
-        });
-      } catch (error) {
-        // Aggregate semantics: every failure here is a tool result, never a
-        // protocol error, because six meta-tools stand in for every server and
-        // one unreachable child must not look like a broken hub.
-        return toolError(`Tool call failed: ${reason(error)}`);
-      }
-    }
+    (params, ctx) => executeHubToolCall(params, ctx, false)
+  );
+
+  hub.registerTool(
+    'call_readonly_tool',
+    {
+      title: 'Call a read-only tool on a server',
+      description: descFor(
+        'call_readonly_tool',
+        'Call a read-only tool on one of the MCP servers (enforced server-side: only tools annotated with readOnlyHint: true and not destructive, or explicitly allowlisted via readOnlyTools, are permitted). Arguments must match the schema from get_tool_schema.'
+      ),
+      inputSchema: callToolInputSchema,
+      annotations: READS
+    },
+    (params, ctx) => executeHubToolCall(params, ctx, true)
   );
 
   hub.registerTool(

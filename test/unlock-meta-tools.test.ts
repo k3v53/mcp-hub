@@ -50,7 +50,8 @@ describe('a hub that locks nothing', () => {
       const names = (await client.listTools()).tools.map(tool => tool.name);
       expect(names).not.toContain('request_unlock');
       expect(names).not.toContain('lock_server');
-      expect(names).toHaveLength(7);
+      expect(names).toContain('call_readonly_tool');
+      expect(names).toHaveLength(9);
       await client.close();
     } finally {
       await stop();

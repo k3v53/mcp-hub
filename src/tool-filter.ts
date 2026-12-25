@@ -15,6 +15,10 @@ import type { Tool } from '@modelcontextprotocol/server';
 export interface ToolFilterConfig {
   allowTools?: string[];
   denyTools?: string[];
+  /** Explicit read-only allowlist for `call_readonly_tool` (useful for upstreams that omit annotations). */
+  readOnlyTools?: string[];
+  /** Explicit read-only denylist for `call_readonly_tool` (overrides upstream `readOnlyHint: true`). */
+  nonReadOnlyTools?: string[];
 }
 
 /** True when this server has a filter at all. */
@@ -38,6 +42,20 @@ export function toolAllowed(config: ToolFilterConfig, name: string): boolean {
   if (config.allowTools !== undefined && !matches(config.allowTools, name)) return false;
   if (config.denyTools !== undefined && matches(config.denyTools, name)) return false;
   return true;
+}
+
+/**
+ * Whether `tool` is permitted through `call_readonly_tool`.
+ *
+ * Precedence:
+ * 1. `nonReadOnlyTools` always denies (even if upstream declares `readOnlyHint: true`).
+ * 2. `readOnlyTools` explicitly allows (for upstreams that omit annotations).
+ * 3. Otherwise requires `annotations.readOnlyHint === true` and `annotations.destructiveHint !== true`.
+ */
+export function isReadOnlyTool(config: ToolFilterConfig, tool: Pick<Tool, 'name' | 'annotations'>): boolean {
+  if (config.nonReadOnlyTools !== undefined && matches(config.nonReadOnlyTools, tool.name)) return false;
+  if (config.readOnlyTools !== undefined && matches(config.readOnlyTools, tool.name)) return true;
+  return tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint !== true;
 }
 
 /** Returns `tools` unchanged when there is no filter, so the common path allocates nothing. */

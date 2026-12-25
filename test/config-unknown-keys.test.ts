@@ -31,7 +31,7 @@ describe('keys the hub ignores', () => {
   it('says nothing about keys every kind of server knows', () => {
     expect(
       parse({
-        stdio: { type: 'stdio', command: 'x', args: [], env: {}, hub: false, keepAlive: true, allowTools: ['a'], denyTools: ['b'], passthrough: 'off', subscriptions: 'off' },
+        stdio: { type: 'stdio', command: 'x', args: [], env: {}, hub: false, keepAlive: true, allowTools: ['a'], denyTools: ['b'], readOnlyTools: ['c'], nonReadOnlyTools: ['d'], passthrough: 'off', subscriptions: 'off' },
         remote: { type: 'http', url: 'https://example.invalid/mcp', headers: {}, oauth: { mode: 'dcr', grant: 'authorization_code' } },
         docker: {
           type: 'docker',
