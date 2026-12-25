@@ -524,10 +524,10 @@ export function buildHubServer(supervisor: Supervisor, secret: string, era: Era,
   hub.registerTool(
     'sleep',
     {
-      title: 'Sleep for N seconds',
-      description: 'Wait for the specified number of seconds before returning start/end timestamps and elapsed duration.',
+      title: 'Sleep for up to 50 seconds',
+      description: 'Wait for long-running processes, builds, deployments, or pending tasks to complete before continuing. Returns start/end timestamps and elapsed duration. Maximum 50 seconds per call (due to client MCP timeout); if you need to wait longer, chain consecutive sleep calls.',
       inputSchema: z.object({
-        seconds: z.number().min(0).max(300).describe('Number of seconds to sleep (0 to 300).')
+        seconds: z.number().min(0).max(50).describe('Number of seconds to sleep (0 to 50). Chain multiple calls for longer waits.')
       }),
       outputSchema: sleepOutput,
       annotations: READS

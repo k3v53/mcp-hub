@@ -76,11 +76,11 @@ RUN echo "apt index epoch: $APT_SECURITY_EPOCH" \
 LABEL io.modelcontextprotocol.server.name="io.github.ni-c/mcp-hub"
 
 WORKDIR /app
-COPY --from=build /app/node_modules ./node_modules
-COPY --from=build /app/dist ./dist
+COPY --chown=node:node --from=build /app/node_modules ./node_modules
+COPY --chown=node:node --from=build /app/dist ./dist
 # Only package.json: the version is read from it at runtime, the lockfile is
 # read by nothing once the install above has happened.
-COPY package.json ./
+COPY --chown=node:node package.json ./
 
 ENV NODE_ENV=production \
     PORT=80 \
