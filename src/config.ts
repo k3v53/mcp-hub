@@ -239,7 +239,20 @@ export interface ParseOptions {
   warn?: (message: string) => void;
 }
 
-const COMMON_KEYS = ['type', 'hub', 'description', 'instructions', 'tags', 'allowTools', 'denyTools', 'passthrough', 'subscriptions', 'unlock'];
+const COMMON_KEYS = [
+  'type',
+  'hub',
+  'description',
+  'instructions',
+  'tags',
+  'allowTools',
+  'denyTools',
+  'readOnlyTools',
+  'nonReadOnlyTools',
+  'passthrough',
+  'subscriptions',
+  'unlock'
+];
 const LIFECYCLE_KEYS = ['keepAlive', 'idleMinutes'];
 const KNOWN_KEYS: Record<ServerConfig['kind'], ReadonlySet<string>> = {
   stdio: new Set([...COMMON_KEYS, ...LIFECYCLE_KEYS, 'command', 'args', 'env']),
@@ -432,7 +445,7 @@ function parseLifecycle(name: string, entry: Record<string, unknown>): Lifecycle
  */
 function parseToolFilter(name: string, entry: Record<string, unknown>): ToolFilterConfig {
   const result: ToolFilterConfig = {};
-  for (const field of ['allowTools', 'denyTools'] as const) {
+  for (const field of ['allowTools', 'denyTools', 'readOnlyTools', 'nonReadOnlyTools'] as const) {
     if (entry[field] === undefined) continue;
     result[field] = validatePatterns(name, field, requireStringArray(name, field, entry[field]));
   }
@@ -905,9 +918,16 @@ export interface ConfigDiff {
 }
 
 /** Only the presence of `unlock` restarts a child, not its contents. */
-/** Only the presence of `unlock` restarts a child, and metadata (`description`, `instructions`, `tags`) hot-reloads in place. */
+/** Only the presence of `unlock` restarts a child, and metadata / read-only overrides hot-reload in place. */
 export function restartFingerprint(config: ServerConfig): string {
-  const { description: _description, instructions: _instructions, tags: _tags, ...rest } = config;
+  const {
+    description: _description,
+    instructions: _instructions,
+    tags: _tags,
+    readOnlyTools: _readOnlyTools,
+    nonReadOnlyTools: _nonReadOnlyTools,
+    ...rest
+  } = config;
   return JSON.stringify(rest.unlock === undefined ? rest : { ...rest, unlock: true });
 }
 
